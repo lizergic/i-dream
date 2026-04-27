@@ -8,6 +8,7 @@ mod events;
 mod hooks;
 mod logging;
 mod modules;
+#[cfg(target_os = "macos")]
 mod service;
 mod store;
 mod transcript;
@@ -123,7 +124,18 @@ async fn main() -> Result<()> {
             // Service management is a thin wrapper over `launchctl`; it
             // does not need the daemon config and should work even if
             // `config.toml` is missing (e.g. first-run `service install`).
-            service::manage(action)?;
+            #[cfg(target_os = "macos")]
+            {
+                service::manage(action)?;
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = action;
+                anyhow::bail!(
+                    "`i-dream service` is currently macOS-only (launchd). \
+                     On Linux, install a systemd unit; on Windows, use `i-dream install` (Phase E)."
+                );
+            }
         }
 
         Command::Dashboard { no_open, run_tests } => {

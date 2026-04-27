@@ -23,9 +23,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal;
+#[cfg(unix)]
 use tokio::signal::unix::{signal as unix_signal, SignalKind};
 use tracing::{debug, error, info, warn};
 
@@ -213,11 +216,18 @@ impl Daemon {
         let check_interval =
             Duration::from_secs(self.config.idle.check_interval_minutes * 60);
 
-        // Bind Unix socket for hook events.
+        // Bind Unix socket for hook events. On Windows, hook ingress is
+        // delivered via the touch-file signal layer (Phase B) instead.
+        #[cfg(unix)]
         let socket_path = self.config.data_dir().join("daemon.sock");
-        bind_socket(&socket_path)?;
+        #[cfg(unix)]
+        {
+            bind_socket(&socket_path)?;
+        }
+        #[cfg(unix)]
         let listener = UnixListener::bind(&socket_path)
             .with_context(|| format!("Failed to bind {}", socket_path.display()))?;
+        #[cfg(unix)]
         info!("Hook socket listening on {}", socket_path.display());
 
         // Install a SIGTERM handler for supervisor-driven shutdown.
@@ -234,48 +244,69 @@ impl Daemon {
         // stays installed for the whole daemon lifetime — dropping
         // the `Signal` would reset the signal disposition back to
         // the default.
+        //
+        // On Windows there is no SIGTERM equivalent we can intercept
+        // from a console process; supervisor shutdown will be wired
+        // through the touch-file signal layer (Phase B) once that lands.
+        #[cfg(unix)]
         let mut sigterm = unix_signal(SignalKind::terminate())
             .context("Failed to install SIGTERM handler")?;
 
         let result: Result<()> = loop {
-            tokio::select! {
-                _ = signal::ctrl_c() => {
-                    info!("Received SIGINT (Ctrl+C), shutting down");
-                    break Ok(());
-                }
-                _ = sigterm.recv() => {
-                    info!("Received SIGTERM (supervisor shutdown), shutting down");
-                    break Ok(());
-                }
-                _ = tokio::time::sleep(check_interval) => {
-                    self.check_and_run().await;
-                }
-                accept = listener.accept() => {
-                    match accept {
-                        Ok((stream, _addr)) => {
-                            // Touch in-memory activity before handling —
-                            // we count "connection received" as activity
-                            // whether or not the event parses.
-                            self.touch_last_activity();
-                            // Spawn the handler so the accept loop stays
-                            // responsive to the next connection and to
-                            // consolidation-timer wakeups.
-                            let store = self.store.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = handle_hook_connection(stream, &store).await {
-                                    warn!("Hook event handler failed: {e:#}");
-                                }
-                            });
+            #[cfg(unix)]
+            {
+                tokio::select! {
+                    _ = signal::ctrl_c() => {
+                        info!("Received SIGINT (Ctrl+C), shutting down");
+                        break Ok(());
+                    }
+                    _ = sigterm.recv() => {
+                        info!("Received SIGTERM (supervisor shutdown), shutting down");
+                        break Ok(());
+                    }
+                    _ = tokio::time::sleep(check_interval) => {
+                        self.check_and_run().await;
+                    }
+                    accept = listener.accept() => {
+                        match accept {
+                            Ok((stream, _addr)) => {
+                                // Touch in-memory activity before handling —
+                                // we count "connection received" as activity
+                                // whether or not the event parses.
+                                self.touch_last_activity();
+                                // Spawn the handler so the accept loop stays
+                                // responsive to the next connection and to
+                                // consolidation-timer wakeups.
+                                let store = self.store.clone();
+                                tokio::spawn(async move {
+                                    if let Err(e) = handle_hook_connection(stream, &store).await {
+                                        warn!("Hook event handler failed: {e:#}");
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                error!("Socket accept failed: {e:#}");
+                            }
                         }
-                        Err(e) => {
-                            error!("Socket accept failed: {e:#}");
-                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                tokio::select! {
+                    _ = signal::ctrl_c() => {
+                        info!("Received Ctrl+C, shutting down");
+                        break Ok(());
+                    }
+                    _ = tokio::time::sleep(check_interval) => {
+                        self.check_and_run().await;
                     }
                 }
             }
         };
 
         // Best-effort cleanup — don't let a missing file block shutdown.
+        #[cfg(unix)]
         if let Err(e) = std::fs::remove_file(&socket_path) {
             debug!("Failed to remove socket file on shutdown: {e}");
         }
@@ -833,6 +864,7 @@ impl Daemon {
 
         // Send SIGTERM. Safety: we verified the PID is alive and the
         // kill(2) syscall with a valid signal is always well-defined.
+        #[cfg(unix)]
         unsafe {
             libc::kill(pid, libc::SIGTERM);
         }
@@ -842,8 +874,19 @@ impl Daemon {
 
         if !exited {
             warn!("Daemon (PID {pid}) did not exit on SIGTERM, sending SIGKILL");
+            #[cfg(unix)]
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
+            }
+            #[cfg(windows)]
+            {
+                // Windows lacks a portable signal-based shutdown path;
+                // graceful stop will be wired through the touch-file
+                // signal layer (Phase B) once that lands.
+                anyhow::bail!(
+                    "Graceful daemon stop is not yet implemented on Windows. \
+                     Use Task Manager to terminate PID {pid} for now."
+                );
             }
             // Give the kernel a moment to reap.
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -946,17 +989,31 @@ fn write_pid_file(path: &Path, pid: u32) -> Result<()> {
 
 /// Check whether a PID refers to a process we could signal.
 ///
-/// Uses `kill(pid, 0)` — the null signal, which performs the usual
-/// permission and existence checks without actually delivering a
+/// On Unix, uses `kill(pid, 0)` — the null signal, which performs the
+/// usual permission and existence checks without actually delivering a
 /// signal. Returns `true` iff the process exists. This is the portable
 /// Unix idiom and is exactly what `systemctl` / `docker` do.
+///
+/// On Windows, this is a stub that returns `pid > 0`. A real Windows
+/// implementation would call `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`
+/// and check `GetExitCodeProcess`; that's deferred to Phase B's
+/// touch-file heartbeat work, which makes this check obsolete in the
+/// cross-platform path.
 fn is_process_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
-    // Safety: kill(2) with sig=0 is always safe — it performs checks
-    // but delivers no signal, and has no side effects on the target.
-    unsafe { libc::kill(pid, 0) == 0 }
+    #[cfg(unix)]
+    {
+        // Safety: kill(2) with sig=0 is always safe — it performs checks
+        // but delivers no signal, and has no side effects on the target.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+    #[cfg(windows)]
+    {
+        // Optimistic stub — see fn doc.
+        true
+    }
 }
 
 /// Poll `is_process_alive` up to `attempts` times waiting `interval`
@@ -988,6 +1045,7 @@ fn pid_file_path() -> PathBuf {
 ///   3. If the connect fails (ECONNREFUSED / ENOENT / similar), the socket
 ///      is stale — remove it and proceed normally.
 ///   4. If no file exists, just ensure the parent directory is present.
+#[cfg(unix)]
 fn bind_socket(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1022,6 +1080,7 @@ fn bind_socket(path: &Path) -> Result<()> {
 ///
 /// Task #4 (SessionStart response injection) will populate the response
 /// body with matched intuitions/intentions for `SessionStart` events.
+#[cfg(unix)]
 async fn handle_hook_connection(stream: UnixStream, store: &Store) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -1282,6 +1341,7 @@ mod tests {
     // If this breaks, hook-to-daemon communication is dead even
     // though the event schema tests still pass.
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn handle_hook_connection_persists_event_to_jsonl() {
         let dir = TempDir::new().unwrap();
@@ -1316,6 +1376,7 @@ mod tests {
         assert_eq!(records[0].event, HookEvent::SessionStart { ts: 42 });
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn handle_hook_connection_rejects_malformed_payload() {
         let dir = TempDir::new().unwrap();
@@ -1343,6 +1404,7 @@ mod tests {
         assert_eq!(store.count_jsonl(EVENTS_LOG).unwrap(), 0);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn handle_hook_connection_handles_multiple_events_in_sequence() {
         // The listener calls handle_hook_connection once per accept.
@@ -1415,6 +1477,7 @@ mod tests {
     // metacog loses its per-tool heartbeat signal and the daemon
     // has no way to prioritize which sessions to deep-sample.
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn tool_use_writes_metacog_activity_sample() {
         let dir = TempDir::new().unwrap();
@@ -1449,6 +1512,7 @@ mod tests {
             "received_at must be set to the daemon-side receive time");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn session_start_does_not_write_activity_sample() {
         // Only tool_use events produce activity samples. SessionStart
@@ -1479,6 +1543,7 @@ mod tests {
         assert_eq!(store.count_jsonl(METACOG_ACTIVITY_LOG).unwrap(), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn bind_socket_removes_stale_file() {
         let dir = TempDir::new().unwrap();
@@ -1491,6 +1556,7 @@ mod tests {
         assert!(!socket_path.exists(), "Stale file should be removed");
     }
 
+    #[cfg(unix)]
     #[test]
     fn bind_socket_creates_parent_dir() {
         let dir = TempDir::new().unwrap();
@@ -1840,6 +1906,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn is_process_alive_reports_false_for_nonexistent_pid() {
         // PID 0x7FFF_FFFF is outside any realistic PID range on Linux
