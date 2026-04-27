@@ -39,3 +39,24 @@ pub enum ReaderError {
 pub fn is_present(db_path: &Path) -> bool {
     db_path.exists()
 }
+
+/// Single entry point that hides the reader-vs-fallback decision from
+/// callers. If `claude_mem_db` exists and opens cleanly, we use it;
+/// otherwise we fall back to the transcript-file scanner rooted at
+/// `fallback_projects_dir`. A failed open is logged at warn-level and
+/// downgraded to the fallback so the daemon never panics on a transient
+/// SQLite issue.
+pub fn open_best_effort(
+    claude_mem_db: &Path,
+    fallback_projects_dir: &Path,
+) -> Box<dyn types::Transcript> {
+    if claude_mem_db.exists() {
+        match reader::ClaudeMemReader::open(claude_mem_db) {
+            Ok(r) => return Box::new(r),
+            Err(e) => {
+                tracing::warn!("claude-mem DB open failed, falling back: {e}");
+            }
+        }
+    }
+    Box::new(fallback::TranscriptFileReader::new(fallback_projects_dir))
+}
