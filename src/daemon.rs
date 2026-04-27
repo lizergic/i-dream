@@ -32,6 +32,8 @@ use tokio::signal;
 use tokio::signal::unix::{signal as unix_signal, SignalKind};
 use tracing::{debug, error, info, warn};
 
+use i_dream::signals::{SignalEvent as SigEvent, SignalReader};
+
 /// Relative path (under the data dir) of the hook-event log.
 const EVENTS_LOG: &str = "logs/events.jsonl";
 
@@ -216,6 +218,14 @@ impl Daemon {
         let check_interval =
             Duration::from_secs(self.config.idle.check_interval_minutes * 60);
 
+        // Touch-file signal mailbox — cross-platform hook ingress.
+        // Unix hosts also keep the socket path active; whichever
+        // arrives first wins. Hook scripts on macOS/Linux can choose
+        // either transport, but Windows scripts use signals only.
+        let signal_reader =
+            SignalReader::new(i_dream::platform::paths::signal_dir());
+        let signal_poll_interval = Duration::from_secs(1);
+
         // Bind Unix socket for hook events. On Windows, hook ingress is
         // delivered via the touch-file signal layer (Phase B) instead.
         #[cfg(unix)]
@@ -264,6 +274,9 @@ impl Daemon {
                         info!("Received SIGTERM (supervisor shutdown), shutting down");
                         break Ok(());
                     }
+                    _ = tokio::time::sleep(signal_poll_interval) => {
+                        self.drain_and_dispatch_signals(&signal_reader);
+                    }
                     _ = tokio::time::sleep(check_interval) => {
                         self.check_and_run().await;
                     }
@@ -297,6 +310,9 @@ impl Daemon {
                     _ = signal::ctrl_c() => {
                         info!("Received Ctrl+C, shutting down");
                         break Ok(());
+                    }
+                    _ = tokio::time::sleep(signal_poll_interval) => {
+                        self.drain_and_dispatch_signals(&signal_reader);
                     }
                     _ = tokio::time::sleep(check_interval) => {
                         self.check_and_run().await;
@@ -338,6 +354,109 @@ impl Daemon {
     /// loop) is all in `run_foreground`.
     pub async fn daemonize(&self) -> Result<()> {
         self.run_foreground().await
+    }
+
+    /// Drain pending signals from the touch-file mailbox and dispatch
+    /// the same per-event side effects as the Unix-socket hook channel:
+    /// append a `HookEventRecord` to `events.jsonl`, touch the activity
+    /// marker, and forward `tool_use` / `user_signal` to their secondary
+    /// logs.
+    ///
+    /// Signal-borne `SessionStart` does NOT generate a briefing here —
+    /// on signal-driven hosts (Windows) the SessionStart hook reads the
+    /// pre-rendered digest at `~/.claude/subconscious/digest.json`, which
+    /// is composed by the consolidation cycle. The socket path retains
+    /// its inline briefing because the hook script is awaiting a
+    /// response on the socket itself.
+    fn drain_and_dispatch_signals(&self, reader: &SignalReader) {
+        let signals = match reader.drain() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!("Signal drain failed: {e:#}");
+                return;
+            }
+        };
+        if signals.is_empty() {
+            return;
+        }
+
+        for sig in signals {
+            // Map the signal-layer name (which mirrors Claude Code hook
+            // names like `post_tool_use`) onto the daemon's `HookEvent`
+            // serde tag (like `tool_use`). Some signal events have no
+            // `HookEvent` counterpart yet — they still count as activity
+            // but produce no records.
+            let hook_tag = match sig.event {
+                SigEvent::SessionStart => "session_start",
+                SigEvent::PostToolUse => "tool_use",
+                SigEvent::UserPromptSubmit => "user_signal",
+                SigEvent::SessionEnd => "session_end",
+                SigEvent::Stop => {
+                    // No HookEvent variant for end-of-turn yet; just
+                    // touch activity so the idle detector counts it.
+                    self.touch_last_activity();
+                    continue;
+                }
+            };
+
+            // Re-merge the event tag so we can re-use HookEvent's serde
+            // schema instead of growing a parallel signal-event enum.
+            let mut object = match sig.payload.clone() {
+                serde_json::Value::Object(m) => m,
+                _ => {
+                    debug!(
+                        "Signal {} carried a non-object payload — ignoring",
+                        sig.event.as_filename_prefix()
+                    );
+                    continue;
+                }
+            };
+            object.insert(
+                "event".to_string(),
+                serde_json::Value::String(hook_tag.to_string()),
+            );
+
+            let merged = serde_json::Value::Object(object);
+            let event: HookEvent = match serde_json::from_value(merged) {
+                Ok(e) => e,
+                Err(e) => {
+                    debug!(
+                        "Signal {} payload didn't deserialize as HookEvent ({e}) — ignoring",
+                        sig.event.as_filename_prefix()
+                    );
+                    continue;
+                }
+            };
+
+            let record = HookEventRecord::new(event.clone());
+            if let Err(e) = self.store.append_jsonl(EVENTS_LOG, &record) {
+                warn!("Failed to append signal-derived event: {e:#}");
+                continue;
+            }
+
+            // Same activity-tracking semantics as the socket path —
+            // any received signal counts as activity.
+            self.touch_last_activity();
+
+            if let HookEvent::ToolUse { tool, ts } = &event {
+                let sample = ToolActivitySample {
+                    received_at: record.received_at,
+                    tool: tool.clone(),
+                    hook_ts: *ts,
+                };
+                if let Err(e) = self.store.append_jsonl(METACOG_ACTIVITY_LOG, &sample) {
+                    warn!("Failed to write metacog activity sample from signal: {e:#}");
+                }
+            }
+            if let HookEvent::UserSignal { .. } = &event {
+                if let Err(e) = self.store.append_jsonl(SIGNALS_LOG, &record) {
+                    warn!("Failed to write user signal from signal-file path: {e:#}");
+                }
+            }
+
+            // Discard sig.file_name — we already deleted the file in drain.
+            let _ = sig;
+        }
     }
 
     /// Check idle state and run consolidation if appropriate.
