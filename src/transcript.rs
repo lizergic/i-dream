@@ -33,10 +33,10 @@ use crate::modules::metacog::{
 };
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+use claude_mem_reader::TranscriptFileReader;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tracing::debug;
 
 // ── Wire schema ────────────────────────────────────────────────
@@ -178,72 +178,41 @@ pub struct SystemEntry {
 
 // ── File discovery & parsing ───────────────────────────────────
 
-/// A transcript file found on disk.
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-pub struct TranscriptFile {
-    pub path: PathBuf,
-    pub project_dir: PathBuf,
-    pub session_id: String,
-}
+/// A transcript file found on disk. Re-exported from the
+/// `claude-mem-reader` crate so callers don't have to know which crate
+/// owns the type — the federation read path lives there now.
+pub type TranscriptFile = claude_mem_reader::SessionFile;
 
 /// Walk `projects_dir` and return every `*.jsonl` session transcript.
 ///
+/// Phase D: file discovery is delegated to `TranscriptFileReader` so all
+/// claude-mem / transcript-file I/O stays inside `claude-mem-reader`.
 /// Returns an empty Vec if the directory doesn't exist — the daemon may
-/// be running in an environment where Claude Code has never run, and
-/// that's not an error condition.
+/// run in environments where Claude Code has never run, and that's not
+/// an error.
 pub fn scan_projects(projects_dir: &Path) -> Result<Vec<TranscriptFile>> {
-    let mut files = Vec::new();
-    if !projects_dir.exists() {
-        return Ok(files);
-    }
-
-    for project in fs::read_dir(projects_dir)
-        .with_context(|| format!("read_dir {}", projects_dir.display()))?
-    {
-        let project = project?;
-        let project_path = project.path();
-        if !project_path.is_dir() {
-            continue;
-        }
-
-        for f in fs::read_dir(&project_path)? {
-            let f = f?;
-            let p = f.path();
-            if p.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-                continue;
-            }
-            // Top-level session files only — the `{session-id}/subagents/`
-            // subtree is handled separately (future work).
-            if !p.is_file() {
-                continue;
-            }
-            let session_id = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("unknown")
-                .to_string();
-            files.push(TranscriptFile {
-                path: p,
-                project_dir: project_path.clone(),
-                session_id,
-            });
-        }
-    }
-
-    // Stable ordering so repeated scans produce deterministic output.
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(files)
+    let reader = TranscriptFileReader::new(projects_dir);
+    reader
+        .list_session_files()
+        .with_context(|| format!("scan_projects {}", projects_dir.display()))
 }
 
 /// Parse a transcript file into [`TranscriptEntry`] values.
+///
+/// Phase D: raw read goes through `TranscriptFileReader::read_session_file`
+/// so the file I/O stays in `claude-mem-reader`. Parsing the JSONL into
+/// the rich `TranscriptEntry` schema is i-dream-specific and stays here.
 ///
 /// Bad lines are logged and skipped, not propagated. This is important
 /// because Claude Code occasionally writes partial lines during crashes
 /// and we'd rather lose one event than the whole session.
 pub fn read_transcript(path: &Path) -> Result<Vec<TranscriptEntry>> {
-    let content =
-        fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    // The reader's projects_dir is unused by `read_session_file`, but
+    // we keep the API symmetrical with `scan_projects` callers.
+    let reader = TranscriptFileReader::new(Path::new(""));
+    let content = reader
+        .read_session_file(path)
+        .with_context(|| format!("read {}", path.display()))?;
     parse_transcript_str(&content)
 }
 
@@ -635,6 +604,7 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::TempDir;
 
     // ── Wire schema ───────────────────────────────────────────

@@ -63,6 +63,9 @@ dotenvy = "0.15"
 # Unix signal handling
 libc = "0.2"
 
+# Federation read path — claude-mem.db reader + transcript-file fallback.
+claude-mem-reader = { path = "crates/claude-mem-reader" }
+
 [dev-dependencies]
 tempfile = "3"
 assert_cmd = "2"

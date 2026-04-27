@@ -108,6 +108,59 @@ fn fallback_reader_returns_empty_for_missing_dir() {
 }
 
 #[test]
+fn list_session_files_walks_projects_subdirs() {
+    // Phase D contract: TranscriptFileReader exposes the file-discovery
+    // primitive previously hand-rolled in i-dream's transcript module.
+    let tmp = TempDir::new().unwrap();
+    let projects = tmp.path().join("projects");
+    let p1 = projects.join("-Users-foo");
+    let p2 = projects.join("-Users-bar");
+    fs::create_dir_all(&p1).unwrap();
+    fs::create_dir_all(&p2).unwrap();
+    fs::write(p1.join("session-1.jsonl"), "").unwrap();
+    fs::write(p1.join("session-2.jsonl"), "").unwrap();
+    fs::write(p1.join("notes.md"), "ignored").unwrap();
+    fs::write(p2.join("session-3.jsonl"), "").unwrap();
+
+    let r = TranscriptFileReader::new(&projects);
+    let files = r.list_session_files().unwrap();
+    assert_eq!(files.len(), 3);
+    let ids: Vec<&str> = files.iter().map(|f| f.session_id.as_str()).collect();
+    assert!(ids.contains(&"session-1"));
+    assert!(ids.contains(&"session-2"));
+    assert!(ids.contains(&"session-3"));
+    // Ordering is stable so repeated scans produce deterministic output.
+    let mut sorted = files.clone();
+    sorted.sort_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(
+        sorted.iter().map(|f| &f.path).collect::<Vec<_>>(),
+        files.iter().map(|f| &f.path).collect::<Vec<_>>(),
+    );
+}
+
+#[test]
+fn list_session_files_returns_empty_for_missing_dir() {
+    let tmp = TempDir::new().unwrap();
+    let r = TranscriptFileReader::new(&tmp.path().join("never-created"));
+    let files = r.list_session_files().unwrap();
+    assert!(files.is_empty());
+}
+
+#[test]
+fn read_session_file_returns_raw_content() {
+    let tmp = TempDir::new().unwrap();
+    let project = tmp.path().join("projects/p1");
+    fs::create_dir_all(&project).unwrap();
+    let path = project.join("sess.jsonl");
+    let body = "line one\nline two\n";
+    fs::write(&path, body).unwrap();
+
+    let r = TranscriptFileReader::new(&tmp.path().join("projects"));
+    let content = r.read_session_file(&path).unwrap();
+    assert_eq!(content, body);
+}
+
+#[test]
 fn fallback_reader_skips_malformed_jsonl_lines() {
     let tmp = TempDir::new().unwrap();
     let projects_dir = tmp.path().join("p1");
