@@ -117,6 +117,11 @@ impl Platform for Impl {
             .status()?;
         Ok(())
     }
+
+    fn render_autostart(binary_path: &Path) -> anyhow::Result<String> {
+        let user = current_username()?;
+        Ok(build_task_xml(binary_path, &user))
+    }
 }
 
 #[cfg(test)]

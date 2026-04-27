@@ -87,6 +87,10 @@ impl Platform for Impl {
         Command::new("open").arg(path).status()?;
         Ok(())
     }
+
+    fn render_autostart(binary_path: &Path) -> anyhow::Result<String> {
+        Ok(build_plist(binary_path))
+    }
 }
 
 fn users_get_uid() -> anyhow::Result<u32> {

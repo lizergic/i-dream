@@ -82,6 +82,10 @@ impl Platform for Impl {
         Command::new("xdg-open").arg(path).status()?;
         Ok(())
     }
+
+    fn render_autostart(binary_path: &Path) -> anyhow::Result<String> {
+        Ok(build_systemd_unit(binary_path))
+    }
 }
 
 #[cfg(test)]
