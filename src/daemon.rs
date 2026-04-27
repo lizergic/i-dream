@@ -66,7 +66,7 @@ struct SurfacedBriefing {
 const METACOG_ACTIVITY_LOG: &str = "metacog/activity.jsonl";
 
 /// Persistent daemon state, saved between consolidation cycles.
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DaemonState {
     pub last_consolidation: Option<DateTime<Utc>>,
     pub total_cycles: u64,
@@ -143,6 +143,16 @@ impl Daemon {
             client,
             cycle_in_progress: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Take a clone of the current in-memory state. Used by the
+    /// post-cycle report refresh so the report renderer doesn't have
+    /// to take the state mutex itself.
+    fn snapshot_state(&self) -> DaemonState {
+        match self.state.lock() {
+            Ok(g) => g.clone(),
+            Err(_) => DaemonState::default(),
+        }
     }
 
     /// Mutate the in-memory state and persist the new snapshot to
@@ -490,6 +500,13 @@ impl Daemon {
                 self.cycle_in_progress.store(false, Ordering::SeqCst);
                 if let Err(e) = result {
                     error!("Consolidation cycle failed: {e:#}");
+                }
+                // Best-effort report refresh — never fail the cycle on
+                // a report write error. The user's `i-dream open` does
+                // its own refresh anyway.
+                let state_snapshot = self.snapshot_state();
+                if let Err(e) = crate::report_io::refresh(&self.config, &state_snapshot) {
+                    debug!("Report refresh after cycle failed: {e:#}");
                 }
             }
             Ok(false) => {
