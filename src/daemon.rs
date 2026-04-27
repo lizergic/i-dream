@@ -1011,8 +1011,14 @@ impl Daemon {
         if !exited {
             warn!("Daemon (PID {pid}) did not exit on SIGTERM, sending SIGKILL");
             #[cfg(unix)]
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
+            {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                // Give the kernel a moment to reap.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = std::fs::remove_file(&pid_path);
+                println!("Force-stopped daemon (PID {pid})");
             }
             #[cfg(windows)]
             {
@@ -1024,10 +1030,6 @@ impl Daemon {
                      Use Task Manager to terminate PID {pid} for now."
                 );
             }
-            // Give the kernel a moment to reap.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = std::fs::remove_file(&pid_path);
-            println!("Force-stopped daemon (PID {pid})");
         } else {
             let _ = std::fs::remove_file(&pid_path);
             println!("Stopped daemon (PID {pid})");

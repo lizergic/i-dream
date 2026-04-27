@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      # ------------------------------------------------------------
+      # cargo build --release: smoke that the workspace links cleanly
+      # on every target. Catches things like an ungated UnixListener
+      # reference on Windows or a missing macOS frameworks link.
+      # ------------------------------------------------------------
+      - name: cargo build --workspace --release
+        run: cargo build --workspace --release
+
+      # ------------------------------------------------------------
+      # Full test suite. Every target's tests must pass per spec.
+      # The fixed-fixture report tests catch HTML regressions; the
+      # claude-mem-reader integration tests cover SQLite + WAL; the
+      # platform_paths/install/signals tests cover the cross-platform
+      # CLI contract.
+      # ------------------------------------------------------------
+      - name: cargo test --workspace
+        run: cargo test --workspace --all-targets
+
+      # ------------------------------------------------------------
+      # End-to-end smoke for `i-dream install --print-only`. Asserts
+      # that each platform emits its specific autostart artifact
+      # marker plus the four hook signal commands. This is the
+      # acceptance-criterion smoke test from Phase G's card.
+      # ------------------------------------------------------------
+      - name: install --print-only smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT=$(./target/release/i-dream install --print-only)
+          echo "$OUT"
+          echo "$OUT" | grep -q "signal session_start --stdin"
+          echo "$OUT" | grep -q "signal post_tool_use --stdin"
+          echo "$OUT" | grep -q "signal user_prompt_submit --stdin --analyze-sentiment"
+          echo "$OUT" | grep -q "signal stop --stdin"
+          case "${{ matrix.os }}" in
+            windows-*)
+              echo "$OUT" | grep -q "LogonTrigger"
+              echo "$OUT" | grep -q "Windows Task Scheduler"
+              ;;
+            macos-*)
+              echo "$OUT" | grep -q "<plist"
+              echo "$OUT" | grep -q "launchd LaunchAgent"
+              ;;
+            ubuntu-*)
+              echo "$OUT" | grep -q "\[Unit\]"
+              echo "$OUT" | grep -q "systemd --user unit"
+              ;;
+          esac
+
