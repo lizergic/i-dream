@@ -87,8 +87,13 @@ Each phase has a hard timeout. Budget cascades — if dreaming uses less than 50
 ### Prerequisites
 
 - Rust 1.78+ (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
-- `socat` for Unix socket communication (`brew install socat`)
 - **One of:** Claude Code CLI (recommended — uses your subscription) **or** `ANTHROPIC_API_KEY` env var (direct API billing)
+
+i-dream now runs on macOS, Linux, and Windows. Hooks talk to the daemon
+through a cross-platform touch-file mailbox under
+`~/.claude/subconscious/signals/` — no `socat`, no Unix socket, no
+Python required. The daemon binary speaks JSON over stdin and writes
+the mailbox itself.
 
 ### Build and install
 
@@ -107,18 +112,23 @@ cargo install --path .
 i-dream config > ~/.claude/subconscious/config.toml
 ```
 
-### Install hooks and start
+### Install hooks and register autostart
 
 ```bash
-# Install Claude Code hooks (modifies ~/.claude/settings.json)
-i-dream hooks install
+# One-shot installer: registers hooks AND your platform's autostart
+# (launchd on macOS, systemd --user on Linux, Task Scheduler on Windows).
+# Idempotent — safe to re-run.
+i-dream install
 
-# Start daemon (daemonized)
-i-dream start -d
+# Preview what would be installed without writing anything:
+i-dream install --print-only
 
 # Verify
 i-dream status
 ```
+
+`i-dream hooks install / uninstall / status` continue to work as
+narrower aliases focused on hook entries only.
 
 ## CLI reference
 
@@ -131,9 +141,14 @@ Commands:
   status             Show daemon status and module health
   dream [phase]      Manually trigger a cycle (sws|rem|wake|all)
   inspect <module>   Inspect state (dreaming|metacog|intuition|introspection|prospective)
-  hooks install      Install hooks into Claude Code settings.json
-  hooks uninstall    Remove i-dream hooks
-  hooks status       Check hook installation status
+  install            One-shot: register hooks + autostart (cross-platform)
+                     Flags: --print-only --hooks-only --autostart-only
+  signal <event>     Emit a signal to the daemon. Used by hook entries:
+                     `i-dream signal user_prompt_submit --stdin --analyze-sentiment`
+  open               Refresh and open the HTML report in your browser
+  hooks install      Install hooks into Claude Code settings.json (alias)
+  hooks uninstall    Remove i-dream hooks (alias)
+  hooks status       Check hook installation status (alias)
   config             Print current config as TOML
 
 Options:
