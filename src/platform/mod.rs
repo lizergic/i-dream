@@ -35,6 +35,12 @@ pub trait Platform {
     fn uninstall_autostart() -> anyhow::Result<()>;
     fn autostart_status() -> AutostartStatus;
     fn open_in_browser(path: &Path) -> anyhow::Result<()>;
+
+    /// Render the would-be autostart artifact (plist / Task XML / unit
+    /// file body) without registering anything. Used by
+    /// `i-dream install --print-only` for CI smoke tests and for users
+    /// who want to inspect what the installer would do.
+    fn render_autostart(binary_path: &Path) -> anyhow::Result<String>;
 }
 
 #[derive(Debug, PartialEq, Eq)]

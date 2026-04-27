@@ -6,6 +6,7 @@ mod dashboard;
 mod dream_trace;
 mod events;
 mod hooks;
+mod install;
 mod logging;
 mod modules;
 #[cfg(target_os = "macos")]
@@ -150,6 +151,15 @@ async fn main() -> Result<()> {
         Command::Config => {
             let config = config::Config::load(&cli.config)?;
             println!("{}", toml::to_string_pretty(&config)?);
+        }
+
+        Command::Install {
+            hooks_only,
+            autostart_only,
+            print_only,
+        } => {
+            let config = config::Config::load(&cli.config)?;
+            install::run(&config, hooks_only, autostart_only, print_only)?;
         }
 
         Command::Signal { event, payload } => {

@@ -86,6 +86,24 @@ pub enum Command {
     /// Show current configuration
     Config,
 
+    /// One-shot installer: registers hooks + autostart in a single
+    /// idempotent step. `--print-only` previews the artifacts (plist /
+    /// task XML / systemd unit, plus the hook script paths) without
+    /// touching the filesystem.
+    Install {
+        /// Skip autostart registration; only install hooks.
+        #[arg(long, conflicts_with = "autostart_only")]
+        hooks_only: bool,
+
+        /// Skip hooks; only register autostart.
+        #[arg(long, conflicts_with = "hooks_only")]
+        autostart_only: bool,
+
+        /// Don't write anything — just print what would be installed.
+        #[arg(long)]
+        print_only: bool,
+    },
+
     /// Emit a signal to the running daemon (used by hook scripts).
     ///
     /// Writes a small JSON file under `~/.claude/subconscious/signals/`.
