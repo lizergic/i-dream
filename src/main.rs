@@ -152,6 +152,16 @@ async fn main() -> Result<()> {
             println!("{}", toml::to_string_pretty(&config)?);
         }
 
+        Command::Signal { event, payload } => {
+            let Some(ev) = i_dream::signals::SignalEvent::from_filename_prefix(&event) else {
+                eprintln!("unknown signal event: {event}");
+                eprintln!("expected one of: session_start, user_prompt_submit, post_tool_use, stop, session_end");
+                std::process::exit(2);
+            };
+            let writer = i_dream::signals::SignalWriter::new(i_dream::platform::paths::signal_dir());
+            writer.write(ev, payload.as_bytes())?;
+        }
+
         Command::Prune {
             dry_run,
             keep_events,
