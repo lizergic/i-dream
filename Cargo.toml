@@ -60,6 +60,9 @@ dirs = "6"
 # .env file loading
 dotenvy = "0.15"
 
+# Sentiment regex for the user_prompt_submit signal analyzer
+regex = "1"
+
 # Unix signal handling
 libc = "0.2"
 
