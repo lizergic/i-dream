@@ -5,8 +5,9 @@
 //! here so the crate has a single integration-test target.
 
 use claude_mem_reader::types::Transcript;
-use claude_mem_reader::ClaudeMemReader;
+use claude_mem_reader::{ClaudeMemReader, TranscriptFileReader};
 use rusqlite::Connection;
+use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, UNIX_EPOCH};
 use tempfile::TempDir;
@@ -75,6 +76,87 @@ fn summaries_for_session_returns_seeded_summary() {
     let s = r.summaries_for_session("s-001").unwrap();
     assert_eq!(s.len(), 1);
     assert!(s[0].content.contains("fix flaky test"));
+}
+
+#[test]
+fn fallback_reader_scans_transcript_jsonl() {
+    let tmp = TempDir::new().unwrap();
+    let projects_dir = tmp.path().join(".claude/projects/myproject");
+    fs::create_dir_all(&projects_dir).unwrap();
+    let transcript = projects_dir.join("transcript.jsonl");
+    let lines = [
+        r#"{"type":"tool_use","name":"Bash","timestamp":"2026-04-20T10:15:00Z","session_id":"s-fb-1"}"#,
+        r#"{"type":"tool_use","name":"Read","timestamp":"2026-04-20T10:16:00Z","session_id":"s-fb-1"}"#,
+    ]
+    .join("\n");
+    fs::write(&transcript, lines).unwrap();
+
+    let r = TranscriptFileReader::new(&tmp.path().join(".claude/projects"));
+    let obs = r.observations_since(UNIX_EPOCH).unwrap();
+    assert_eq!(obs.len(), 2);
+    assert_eq!(obs[0].session_id, "s-fb-1");
+    assert!(obs.iter().any(|o| o.text == "Bash"));
+    assert!(obs.iter().any(|o| o.text == "Read"));
+}
+
+#[test]
+fn fallback_reader_returns_empty_for_missing_dir() {
+    let tmp = TempDir::new().unwrap();
+    let r = TranscriptFileReader::new(&tmp.path().join("does-not-exist"));
+    let obs = r.observations_since(UNIX_EPOCH).unwrap();
+    assert!(obs.is_empty());
+}
+
+#[test]
+fn fallback_reader_skips_malformed_jsonl_lines() {
+    let tmp = TempDir::new().unwrap();
+    let projects_dir = tmp.path().join("p1");
+    fs::create_dir_all(&projects_dir).unwrap();
+    fs::write(
+        projects_dir.join("transcript.jsonl"),
+        // Two valid tool_use lines bracketing one garbage line and one
+        // valid-but-not-tool_use line — only the bookends count.
+        format!(
+            "{}\n{}\n{}\n{}\n",
+            r#"{"type":"tool_use","name":"Grep","timestamp":"2026-04-20T10:15:00Z","session_id":"s-1"}"#,
+            "{this isn't json",
+            r#"{"type":"chat","content":"hi","session_id":"s-1"}"#,
+            r#"{"type":"tool_use","name":"Edit","timestamp":"2026-04-20T10:17:00Z","session_id":"s-1"}"#,
+        ),
+    )
+    .unwrap();
+
+    let r = TranscriptFileReader::new(tmp.path());
+    let obs = r.observations_since(UNIX_EPOCH).unwrap();
+    assert_eq!(obs.len(), 2);
+}
+
+#[test]
+fn factory_prefers_db_when_present() {
+    let (_tmp, db_path) = seed_db();
+    let projects_dir = std::path::Path::new("M:/nonexistent-test-projects");
+    let t = claude_mem_reader::open_best_effort(&db_path, projects_dir);
+    let obs = t.observations_since(UNIX_EPOCH).unwrap();
+    assert_eq!(obs.len(), 3);
+}
+
+#[test]
+fn factory_falls_back_when_db_absent() {
+    let tmp = TempDir::new().unwrap();
+    let projects_dir = tmp.path().join(".claude/projects/p1");
+    fs::create_dir_all(&projects_dir).unwrap();
+    fs::write(
+        projects_dir.join("transcript.jsonl"),
+        r#"{"type":"tool_use","name":"Bash","timestamp":"2026-04-20T10:15:00Z","session_id":"s-fb-1"}"#,
+    )
+    .unwrap();
+    let t = claude_mem_reader::open_best_effort(
+        &tmp.path().join("nonexistent.db"),
+        &tmp.path().join(".claude/projects"),
+    );
+    let obs = t.observations_since(UNIX_EPOCH).unwrap();
+    assert_eq!(obs.len(), 1);
+    assert_eq!(obs[0].session_id, "s-fb-1");
 }
 
 #[test]
