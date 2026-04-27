@@ -1448,6 +1448,7 @@ mod tests {
     use crate::modules::introspection::Trend;
     use crate::modules::prospective::Action;
     use tempfile::TempDir;
+    #[cfg(unix)]
     use tokio::io::AsyncReadExt;
 
     // ── Socket listener end-to-end ────────────────────────────

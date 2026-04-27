@@ -17,7 +17,7 @@ pub mod types;
 mod fallback;
 mod reader;
 
-pub use fallback::TranscriptFileReader;
+pub use fallback::{SessionFile, TranscriptFileReader};
 pub use reader::ClaudeMemReader;
 pub use types::*;
 
