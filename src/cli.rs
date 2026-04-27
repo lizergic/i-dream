@@ -111,12 +111,28 @@ pub enum Command {
     /// the Unix-socket hook channel on platforms where it isn't
     /// available (Windows) and serving as a single transport everywhere
     /// else.
+    ///
+    /// Hook scripts pass Claude Code's hook payload via `--stdin`
+    /// (Claude Code writes it to the hook's stdin). For
+    /// `user_prompt_submit`, add `--analyze-sentiment` to enrich the
+    /// payload with the same frustration / correction / positivity
+    /// fields that the legacy Unix-socket hook computed inline.
     Signal {
         /// Event name: session_start, user_prompt_submit, post_tool_use, stop, session_end
         event: String,
         /// JSON payload (defaults to `{}`)
         #[arg(long, default_value = "{}")]
         payload: String,
+        /// Read JSON payload from stdin instead of `--payload`. If
+        /// stdin is empty or not a TTY-less stream, the `--payload`
+        /// value is used.
+        #[arg(long)]
+        stdin: bool,
+        /// Run the prompt-sentiment analyzer and merge its fields into
+        /// the payload. The payload (after `--stdin` resolution) must
+        /// contain a `prompt` string field.
+        #[arg(long)]
+        analyze_sentiment: bool,
     },
 
     /// Prune oldest entries from JSONL stores to reclaim disk space.

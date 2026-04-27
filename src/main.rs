@@ -9,12 +9,13 @@ mod hooks;
 mod install;
 mod logging;
 mod modules;
+mod signal_analysis;
 #[cfg(target_os = "macos")]
 mod service;
 mod store;
 mod transcript;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use cli::{Cli, Command};
 use tracing::{info, warn};
@@ -162,14 +163,61 @@ async fn main() -> Result<()> {
             install::run(&config, hooks_only, autostart_only, print_only)?;
         }
 
-        Command::Signal { event, payload } => {
+        Command::Signal {
+            event,
+            payload,
+            stdin,
+            analyze_sentiment,
+        } => {
             let Some(ev) = i_dream::signals::SignalEvent::from_filename_prefix(&event) else {
                 eprintln!("unknown signal event: {event}");
-                eprintln!("expected one of: session_start, user_prompt_submit, post_tool_use, stop, session_end");
+                eprintln!(
+                    "expected one of: session_start, user_prompt_submit, post_tool_use, stop, session_end"
+                );
                 std::process::exit(2);
             };
-            let writer = i_dream::signals::SignalWriter::new(i_dream::platform::paths::signal_dir());
-            writer.write(ev, payload.as_bytes())?;
+
+            let raw = if stdin {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    payload
+                } else {
+                    trimmed.to_string()
+                }
+            } else {
+                payload
+            };
+
+            let mut value: serde_json::Value = serde_json::from_str(&raw)
+                .with_context(|| format!("invalid JSON payload: {raw}"))?;
+
+            if analyze_sentiment {
+                let prompt = value
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if !prompt.is_empty() {
+                    let s = signal_analysis::analyze_prompt(&prompt);
+                    let obj = value.as_object_mut().context("payload is not a JSON object")?;
+                    obj.insert("uppercase_words".into(), s.uppercase_words.into());
+                    obj.insert("swear_count".into(), s.swear_count.into());
+                    obj.insert("correction".into(), s.correction.into());
+                    obj.insert("positive".into(), s.positive.into());
+                    obj.insert(
+                        "frustration_score".into(),
+                        serde_json::json!(s.frustration_score),
+                    );
+                }
+            }
+
+            let writer = i_dream::signals::SignalWriter::new(
+                i_dream::platform::paths::signal_dir(),
+            );
+            writer.write(ev, serde_json::to_vec(&value)?.as_slice())?;
         }
 
         Command::Prune {

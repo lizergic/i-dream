@@ -48,17 +48,19 @@ fn install_print_only_emits_autostart_artifact() {
 }
 
 #[test]
-fn install_print_only_lists_hook_scripts() {
+fn install_print_only_lists_hook_signal_commands() {
     let (dir, _data_dir) = sandbox();
     cmd_in(dir.path())
         .args(["install", "--print-only"])
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("session-start.sh")
-                .and(predicate::str::contains("post-tool-use.sh"))
-                .and(predicate::str::contains("user-prompt-submit.sh"))
-                .and(predicate::str::contains("stop.sh")),
+            predicate::str::contains("signal session_start --stdin")
+                .and(predicate::str::contains("signal post_tool_use --stdin"))
+                .and(predicate::str::contains(
+                    "signal user_prompt_submit --stdin --analyze-sentiment",
+                ))
+                .and(predicate::str::contains("signal stop --stdin")),
         );
 }
 
@@ -88,8 +90,8 @@ fn install_autostart_only_print_only_skips_hooks_section() {
         .args(["install", "--print-only", "--autostart-only"])
         .assert()
         .success()
-        // Autostart-only output should NOT mention any hook script.
-        .stdout(predicate::str::contains("session-start.sh").not())
+        // Autostart-only output should NOT mention any hook signal command.
+        .stdout(predicate::str::contains("signal session_start").not())
         .stdout(predicate::str::contains("Autostart").or(predicate::str::contains("LogonTrigger")
             .or(predicate::str::contains("<plist"))
             .or(predicate::str::contains("[Unit]"))));
@@ -112,5 +114,5 @@ fn install_hooks_only_print_only_skips_autostart_section() {
         .assert()
         .success()
         .stdout(predicate::str::contains(autostart_marker).not())
-        .stdout(predicate::str::contains("session-start.sh"));
+        .stdout(predicate::str::contains("signal session_start --stdin"));
 }

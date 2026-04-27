@@ -1,13 +1,18 @@
 //! Hook management — install, uninstall, and check Claude Code hooks.
 //!
-//! Hooks connect the running Claude Code session to the i-dream daemon
-//! via Unix socket communication.
+//! Hooks register entries in `~/.claude/settings.json` that point at
+//! the i-dream binary's `signal` subcommand. Claude Code invokes the
+//! command with the hook event's JSON payload on stdin; the signal
+//! subcommand merges optional sentiment analysis (UserPromptSubmit
+//! only) and writes a touch-file under `~/.claude/subconscious/signals/`
+//! that the daemon drains on its 1-second poll. The whole pipe is
+//! cross-platform — no bash, no Python, no Unix sockets.
 
 use crate::cli::HookAction;
 use crate::config::{expand_tilde, Config};
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tracing::info;
 
 /// Manage hook lifecycle.
@@ -25,17 +30,12 @@ pub fn manage(config: &Config, action: HookAction) -> Result<()> {
 
 /// Install i-dream hooks into Claude Code settings.
 fn install(config: &Config) -> Result<()> {
-    let hooks_dir = config.data_dir().join("hooks");
-    std::fs::create_dir_all(&hooks_dir)?;
-
-    // Write hook scripts
-    write_session_start_hook(&hooks_dir, config)?;
-    write_post_tool_use_hook(&hooks_dir, config)?;
-    write_stop_hook(&hooks_dir, config)?;
-    write_user_prompt_submit_hook(&hooks_dir, config)?;
-
-    // Update Claude Code settings.json
+    let bin = current_exe_path()?;
     let settings_path = expand_tilde(Path::new("~/.claude/settings.json"));
+    if let Some(parent) = settings_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
     let mut settings: Value = if settings_path.exists() {
         let content = std::fs::read_to_string(&settings_path)?;
         serde_json::from_str(&content)?
@@ -49,22 +49,38 @@ fn install(config: &Config) -> Result<()> {
         .entry("hooks")
         .or_insert_with(|| serde_json::json!({}));
 
-    let hooks_obj = hooks
-        .as_object_mut()
-        .context("hooks is not an object")?;
+    let hooks_obj = hooks.as_object_mut().context("hooks is not an object")?;
 
-    // Add our hooks (preserving existing ones)
     if config.hooks.session_start {
-        add_hook_entry(hooks_obj, "SessionStart", &hooks_dir.join("session-start.sh"));
+        add_hook_entry(
+            hooks_obj,
+            "SessionStart",
+            &signal_command(&bin, "session_start", false),
+        );
     }
     if config.hooks.post_tool_use {
-        add_hook_entry(hooks_obj, "PostToolUse", &hooks_dir.join("post-tool-use.sh"));
+        add_hook_entry(
+            hooks_obj,
+            "PostToolUse",
+            &signal_command(&bin, "post_tool_use", false),
+        );
     }
     if config.hooks.stop {
-        add_hook_entry(hooks_obj, "Stop", &hooks_dir.join("stop.sh"));
+        add_hook_entry(
+            hooks_obj,
+            "Stop",
+            &signal_command(&bin, "stop", false),
+        );
     }
     if config.hooks.user_prompt_submit {
-        add_hook_entry(hooks_obj, "UserPromptSubmit", &hooks_dir.join("user-prompt-submit.sh"));
+        // UserPromptSubmit gets sentiment analysis so the daemon sees
+        // frustration / correction / positivity fields without making
+        // a second pass over the prompt.
+        add_hook_entry(
+            hooks_obj,
+            "UserPromptSubmit",
+            &signal_command(&bin, "user_prompt_submit", true),
+        );
     }
 
     let content = serde_json::to_string_pretty(&settings)?;
@@ -77,6 +93,8 @@ fn install(config: &Config) -> Result<()> {
 
 /// Remove i-dream hooks from Claude Code settings.
 fn uninstall(config: &Config) -> Result<()> {
+    let _ = config; // current uninstaller is binary-path-based; config kept for future per-event opts
+    let bin = current_exe_path()?;
     let settings_path = expand_tilde(Path::new("~/.claude/settings.json"));
     if !settings_path.exists() {
         println!("No settings.json found — nothing to uninstall");
@@ -87,8 +105,7 @@ fn uninstall(config: &Config) -> Result<()> {
     let mut settings: Value = serde_json::from_str(&content)?;
 
     if let Some(hooks) = settings.get_mut("hooks").and_then(|h| h.as_object_mut()) {
-        let hooks_dir = config.data_dir().join("hooks");
-        let prefix = hooks_dir.to_string_lossy().to_string();
+        let bin_str = bin.to_string_lossy().to_string();
 
         for (_event, entries) in hooks.iter_mut() {
             if let Some(arr) = entries.as_array_mut() {
@@ -96,7 +113,7 @@ fn uninstall(config: &Config) -> Result<()> {
                     entry
                         .get("command")
                         .and_then(|c| c.as_str())
-                        .map(|cmd| !cmd.contains(&prefix))
+                        .map(|cmd| !cmd.contains(&bin_str) && !is_legacy_idream_command(cmd))
                         .unwrap_or(true)
                 });
             }
@@ -113,6 +130,8 @@ fn uninstall(config: &Config) -> Result<()> {
 
 /// Check hook installation status.
 fn status(config: &Config) -> Result<String> {
+    let _ = config;
+    let bin = current_exe_path()?;
     let settings_path = expand_tilde(Path::new("~/.claude/settings.json"));
     let mut out = String::new();
 
@@ -122,8 +141,7 @@ fn status(config: &Config) -> Result<String> {
 
     let content = std::fs::read_to_string(&settings_path)?;
     let settings: Value = serde_json::from_str(&content)?;
-    let hooks_dir = config.data_dir().join("hooks");
-    let prefix = hooks_dir.to_string_lossy().to_string();
+    let bin_str = bin.to_string_lossy().to_string();
 
     let check_events = ["SessionStart", "PostToolUse", "Stop", "UserPromptSubmit"];
 
@@ -137,7 +155,9 @@ fn status(config: &Config) -> Result<String> {
                     entry
                         .get("command")
                         .and_then(|c| c.as_str())
-                        .map(|cmd| cmd.contains(&prefix))
+                        .map(|cmd| {
+                            cmd.contains(&bin_str) || is_legacy_idream_command(cmd)
+                        })
                         .unwrap_or(false)
                 })
             })
@@ -150,14 +170,10 @@ fn status(config: &Config) -> Result<String> {
     Ok(out)
 }
 
-fn add_hook_entry(
-    hooks: &mut serde_json::Map<String, Value>,
-    event: &str,
-    script_path: &std::path::Path,
-) {
+fn add_hook_entry(hooks: &mut serde_json::Map<String, Value>, event: &str, command: &str) {
     let entry = serde_json::json!({
         "type": "command",
-        "command": format!("bash {}", script_path.display())
+        "command": command
     });
 
     let arr = hooks
@@ -166,12 +182,10 @@ fn add_hook_entry(
         .as_array_mut()
         .unwrap();
 
-    // Don't add duplicates
-    let script_str = script_path.display().to_string();
     let already_exists = arr.iter().any(|e| {
         e.get("command")
             .and_then(|c| c.as_str())
-            .map(|cmd| cmd.contains(&script_str))
+            .map(|cmd| cmd == command)
             .unwrap_or(false)
     });
 
@@ -180,353 +194,156 @@ fn add_hook_entry(
     }
 }
 
+/// Build the command-line string written into settings.json.
+///
+/// `<i-dream-path> signal <event> --stdin [--analyze-sentiment]`
+///
+/// `--stdin` is always used: Claude Code writes the hook event payload
+/// to the hook's stdin, so we read it there. `analyze_sentiment` is
+/// only set for UserPromptSubmit, where we want to enrich the payload
+/// with frustration / correction / positivity fields before the daemon
+/// sees it.
+fn signal_command(bin: &Path, event: &str, analyze_sentiment: bool) -> String {
+    let bin_str = quote_path(bin);
+    let mut cmd = format!("{bin_str} signal {event} --stdin");
+    if analyze_sentiment {
+        cmd.push_str(" --analyze-sentiment");
+    }
+    cmd
+}
+
+/// Quote a path for shell safety. Only quotes when the path contains
+/// whitespace; the daemon binary path on Windows often lives under
+/// `C:\Program Files\` etc.
+fn quote_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    if s.chars().any(char::is_whitespace) {
+        format!("\"{s}\"")
+    } else {
+        s
+    }
+}
+
+/// Detect a legacy `bash <path>/<event>.sh` hook entry from before
+/// Phase E.5. We treat these as i-dream hooks during uninstall/status
+/// so users upgrading from the bash-script era have a clean migration.
+fn is_legacy_idream_command(cmd: &str) -> bool {
+    cmd.contains("subconscious/hooks/")
+        || cmd.contains("subconscious\\hooks\\")
+        || cmd.contains("subconscious/hooks\\")
+        || cmd.contains("subconscious\\hooks/")
+}
+
+fn current_exe_path() -> Result<PathBuf> {
+    Ok(std::env::current_exe()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // ── add_hook_entry: JSON manipulation ─────────────────────
-    // This function modifies the user's ~/.claude/settings.json.
-    // Getting the JSON structure wrong means Claude Code won't
-    // recognize the hooks. Idempotency is critical — running
-    // `i-dream hooks install` twice must not create duplicates.
+    // ── add_hook_entry: idempotence + JSON shape ────────────────
+    // settings.json is the user's source of truth. Getting the JSON
+    // shape wrong means Claude Code silently ignores the hooks; getting
+    // idempotence wrong means duplicate entries pile up on every
+    // re-install.
 
     #[test]
     fn add_hook_creates_entry_with_correct_format() {
         let mut hooks = serde_json::Map::new();
-        let script = std::path::Path::new("/tmp/hooks/session-start.sh");
+        let cmd = "/usr/local/bin/i-dream signal session_start --stdin";
 
-        add_hook_entry(&mut hooks, "SessionStart", script);
+        add_hook_entry(&mut hooks, "SessionStart", cmd);
 
         let arr = hooks["SessionStart"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["type"], "command");
-        assert_eq!(
-            arr[0]["command"].as_str().unwrap(),
-            "bash /tmp/hooks/session-start.sh"
-        );
+        assert_eq!(arr[0]["command"].as_str().unwrap(), cmd);
     }
 
     #[test]
     fn add_hook_is_idempotent() {
         let mut hooks = serde_json::Map::new();
-        let script = std::path::Path::new("/tmp/hooks/test.sh");
+        let cmd = "/usr/local/bin/i-dream signal post_tool_use --stdin";
 
-        add_hook_entry(&mut hooks, "PostToolUse", script);
-        add_hook_entry(&mut hooks, "PostToolUse", script);
-        add_hook_entry(&mut hooks, "PostToolUse", script);
+        add_hook_entry(&mut hooks, "PostToolUse", cmd);
+        add_hook_entry(&mut hooks, "PostToolUse", cmd);
+        add_hook_entry(&mut hooks, "PostToolUse", cmd);
 
         let arr = hooks["PostToolUse"].as_array().unwrap();
-        assert_eq!(arr.len(), 1, "Duplicate entries must not be created");
+        assert_eq!(arr.len(), 1, "duplicate entries must not be created");
     }
 
     #[test]
     fn add_hook_preserves_existing_entries() {
         let mut hooks = serde_json::Map::new();
+        hooks.insert(
+            "SessionStart".into(),
+            serde_json::json!([
+                { "type": "command", "command": "bash /other-tool/hook.sh" }
+            ]),
+        );
 
-        // Simulate an existing hook from another tool
-        hooks.insert("SessionStart".into(), serde_json::json!([
-            { "type": "command", "command": "bash /other-tool/hook.sh" }
-        ]));
-
-        let script = std::path::Path::new("/tmp/hooks/session-start.sh");
-        add_hook_entry(&mut hooks, "SessionStart", script);
+        let cmd = "/usr/local/bin/i-dream signal session_start --stdin";
+        add_hook_entry(&mut hooks, "SessionStart", cmd);
 
         let arr = hooks["SessionStart"].as_array().unwrap();
-        assert_eq!(arr.len(), 2, "Should preserve the existing hook entry");
+        assert_eq!(arr.len(), 2);
         assert!(
             arr[0]["command"].as_str().unwrap().contains("other-tool"),
-            "Original hook should be first"
+            "original hook should be first"
         );
     }
 
     #[test]
     fn add_hook_creates_array_if_event_missing() {
         let mut hooks = serde_json::Map::new();
-        // No "Stop" key exists yet
-
-        let script = std::path::Path::new("/tmp/hooks/stop.sh");
-        add_hook_entry(&mut hooks, "Stop", script);
+        let cmd = "/usr/local/bin/i-dream signal stop --stdin";
+        add_hook_entry(&mut hooks, "Stop", cmd);
 
         assert!(hooks.contains_key("Stop"));
         let arr = hooks["Stop"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
     }
 
-    // ── Hook script generation ────────────────────────────────
-    // The generated bash scripts are the bridge between Claude Code
-    // hooks and the i-dream daemon. They must include the correct
-    // socket path and activity signal path from config.
+    // ── signal_command: shell formatting ────────────────────────
 
     #[test]
-    fn session_start_hook_contains_socket_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::default();
-
-        write_session_start_hook(dir.path(), &config).unwrap();
-
-        let script = std::fs::read_to_string(dir.path().join("session-start.sh")).unwrap();
-        let expected_socket = config.data_dir().join("daemon.sock");
+    fn signal_command_quotes_paths_with_spaces() {
+        let p = std::path::Path::new("C:/Program Files/i-dream/i-dream.exe");
+        let cmd = signal_command(p, "session_start", false);
         assert!(
-            script.contains(&expected_socket.to_string_lossy().to_string()),
-            "Script must reference the daemon socket path"
+            cmd.starts_with('"'),
+            "path with spaces must be quoted: {cmd}"
         );
-        assert!(script.starts_with("#!/bin/bash"), "Must have bash shebang");
-        assert!(script.contains("AF_UNIX"), "Must use Python socket.AF_UNIX for Unix socket comms");
-        assert!(script.contains("session_start"), "Must send session_start event");
+        assert!(cmd.ends_with("signal session_start --stdin"));
     }
 
     #[test]
-    fn post_tool_use_hook_contains_activity_signal() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::default();
-
-        write_post_tool_use_hook(dir.path(), &config).unwrap();
-
-        let script = std::fs::read_to_string(dir.path().join("post-tool-use.sh")).unwrap();
-        let activity_path = expand_tilde(&config.idle.activity_signal);
-        assert!(
-            script.contains(&activity_path.to_string_lossy().to_string()),
-            "Script must touch the activity signal file"
-        );
-        assert!(script.contains("tool_use"), "Must send tool_use event");
+    fn signal_command_does_not_quote_simple_paths() {
+        let p = std::path::Path::new("/usr/local/bin/i-dream");
+        let cmd = signal_command(p, "session_start", false);
+        assert!(cmd.starts_with("/usr/local/bin/i-dream"));
     }
 
     #[test]
-    fn stop_hook_sends_session_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::default();
-
-        write_stop_hook(dir.path(), &config).unwrap();
-
-        let script = std::fs::read_to_string(dir.path().join("stop.sh")).unwrap();
-        assert!(script.contains("session_end"), "Must send session_end event");
+    fn signal_command_for_user_prompt_submit_adds_sentiment_flag() {
+        let p = std::path::Path::new("/usr/local/bin/i-dream");
+        let cmd = signal_command(p, "user_prompt_submit", true);
+        assert!(cmd.contains("--analyze-sentiment"));
+        assert!(cmd.contains("--stdin"));
     }
+
+    // ── legacy detection ────────────────────────────────────────
 
     #[test]
-    fn user_prompt_submit_hook_emits_no_stdout() {
-        // The hook MUST NOT print to stdout — Claude Code injects stdout
-        // into the user's message for UserPromptSubmit hooks.
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::default();
-
-        write_user_prompt_submit_hook(dir.path(), &config).unwrap();
-
-        let script = std::fs::read_to_string(dir.path().join("user-prompt-submit.sh")).unwrap();
-        // The only `echo` allowed is inside the Python heredoc or the `touch` command.
-        // There must be no bare `echo "$RESPONSE"` that prints to stdout.
-        assert!(script.contains("user_signal"), "Must send user_signal event");
-        assert!(script.contains("IDREAM_INPUT"), "Must pass prompt via env var");
-        assert!(script.contains("AF_UNIX"), "Must use Python socket.AF_UNIX for Unix socket comms");
-        // Key safety check: no raw echo that would inject into user's message
-        assert!(
-            !script.contains("\necho \"$RESULT\""),
-            "Must NOT echo result to stdout — that would corrupt user messages"
-        );
+    fn is_legacy_idream_command_recognizes_old_bash_scripts() {
+        assert!(is_legacy_idream_command(
+            "bash /home/u/.claude/subconscious/hooks/session-start.sh"
+        ));
+        assert!(is_legacy_idream_command(
+            "bash C:\\Users\\u\\.claude\\subconscious\\hooks\\stop.sh"
+        ));
+        assert!(!is_legacy_idream_command("bash /other-tool/hook.sh"));
     }
-
-    #[test]
-    fn user_prompt_submit_hook_contains_socket_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = Config::default();
-
-        write_user_prompt_submit_hook(dir.path(), &config).unwrap();
-
-        let script = std::fs::read_to_string(dir.path().join("user-prompt-submit.sh")).unwrap();
-        let expected_socket = config.data_dir().join("daemon.sock");
-        assert!(
-            script.contains(&expected_socket.to_string_lossy().to_string()),
-            "Script must reference the daemon socket path"
-        );
-    }
-}
-
-fn write_session_start_hook(dir: &std::path::Path, config: &Config) -> Result<()> {
-    let socket = config.data_dir().join("daemon.sock");
-    let script = format!(
-        r#"#!/bin/bash
-# i-dream: SessionStart hook — injects subconscious signals
-SOCKET="{socket}"
-if [ -S "$SOCKET" ]; then
-    RESPONSE=$(echo '{{"event":"session_start","ts":'$(date +%s)'}}' \
-        | python3 -c "
-import sys, socket as S
-s = S.socket(S.AF_UNIX)
-s.connect('$SOCKET')
-s.sendall(sys.stdin.buffer.read())
-s.settimeout(2)
-try:
-    data = b''
-    while True:
-        chunk = s.recv(4096)
-        if not chunk: break
-        data += chunk
-    sys.stdout.buffer.write(data)
-except Exception: pass
-s.close()
-" 2>/dev/null)
-    if [ -n "$RESPONSE" ]; then
-        echo "$RESPONSE"
-    fi
-fi
-# Touch activity signal
-touch "{activity}"
-"#,
-        socket = socket.display(),
-        activity = expand_tilde(&config.idle.activity_signal).display(),
-    );
-    std::fs::write(dir.join("session-start.sh"), &script)?;
-    Ok(())
-}
-
-fn write_post_tool_use_hook(dir: &std::path::Path, config: &Config) -> Result<()> {
-    let socket = config.data_dir().join("daemon.sock");
-    let script = format!(
-        r#"#!/bin/bash
-# i-dream: PostToolUse hook — captures tool execution metadata
-SOCKET="{socket}"
-if [ -S "$SOCKET" ]; then
-    echo '{{"event":"tool_use","tool":"'$TOOL_NAME'","ts":'$(date +%s)'}}' \
-        | python3 -c "import sys,socket as S; s=S.socket(S.AF_UNIX); s.connect('$SOCKET'); s.sendall(sys.stdin.buffer.read()); s.close()" 2>/dev/null || true
-fi
-# Touch activity signal
-touch "{activity}"
-"#,
-        socket = socket.display(),
-        activity = expand_tilde(&config.idle.activity_signal).display(),
-    );
-    std::fs::write(dir.join("post-tool-use.sh"), &script)?;
-    Ok(())
-}
-
-fn write_user_prompt_submit_hook(dir: &std::path::Path, config: &Config) -> Result<()> {
-    let socket = config.data_dir().join("daemon.sock");
-    // IMPORTANT: UserPromptSubmit is a blocking hook — stdout is injected into
-    // the user's message. This script must emit NOTHING to stdout.
-    //
-    // The Python heredoc (PYEOF) has no variable expansion ('PYEOF' is quoted),
-    // so Python reads the hook JSON from the IDREAM_INPUT env var instead of stdin.
-    // The socket path is passed via IDREAM_SOCKET. Python sends directly via
-    // socket.AF_UNIX — no socat dependency needed.
-    //
-    // The {{...}} below become literal {..} after Rust's format! processes the string,
-    // i.e. Python dict literals and the {2,} regex quantifier.
-    let script = format!(
-        r#"#!/bin/bash
-# i-dream: UserPromptSubmit hook — captures conversational sentiment signals
-# NOTE: stdout is injected into the user message by Claude Code.
-#       This script MUST emit nothing to stdout.
-SOCKET="{socket}"
-if [ ! -S "$SOCKET" ]; then exit 0; fi
-
-# Save stdin before it is consumed; pass prompt and socket path to Python via env vars
-HOOK_INPUT=$(cat)
-
-# Analyze and send a user_signal event to the daemon (best-effort, no stdout)
-IDREAM_INPUT="$HOOK_INPUT" IDREAM_SOCKET="$SOCKET" python3 << 'PYEOF' 2>/dev/null || true
-import sys, re, json, time, os, socket as _sock
-
-raw = os.environ.get("IDREAM_INPUT", "")
-sock_path = os.environ.get("IDREAM_SOCKET", "")
-if not raw or not sock_path:
-    sys.exit(0)
-try:
-    data = json.loads(raw)
-    prompt = data.get("prompt", "")
-except Exception:
-    sys.exit(0)
-
-if not prompt:
-    sys.exit(0)
-
-# ALL-CAPS words (≥2 letters) — proxy for emphasis or frustration
-uppercase_words = len(re.findall(r"\b[A-Z]{{2,}}\b", prompt))
-
-# Frustration and swear word detection
-swear_re = re.compile(
-    r"\b(wtf|what\s+the\s+f(?:uck)?|fuck(?:ing)?|shit|bullshit|damn(?:it)?|"
-    r"crap|imbecile|idiot|moron|stupid|dumb|awful|terrible|horrible|broken|"
-    r"worst|useless|garbage|trash|ridiculous|absurd|pathetic)\b",
-    re.IGNORECASE
-)
-swear_count = len(swear_re.findall(prompt))
-
-# Correction / pushback signals
-correction_re = re.compile(
-    r"(no,?\s+that|wrong[.! ]|undo\s+this|revert\s+this|not\s+right|"
-    r"not\s+what\s+i\s+want|i\s+said\b|try\s+again|go\s+back|start\s+over|"
-    r"you\s+misunderstood|not\s+correct|please\s+fix|you.?re\s+wrong|"
-    r"that.?s\s+wrong|no\s+no\b|stop\s+doing|i\s+didn.?t\s+ask)",
-    re.IGNORECASE
-)
-correction = bool(correction_re.search(prompt))
-
-# Positive feedback signals
-positive_re = re.compile(
-    r"(perfect[.! ]|exactly[.! ]|great\s+job|well\s+done|"
-    r"that.?s\s+(?:right|correct|perfect)|yes,?\s+that|"
-    r"good\s+work|nice\s+work|thank\s*(?:s|\s+you)|"
-    r"brilliant|excellent|nailed\s+it|love\s+it|that\s+works|"
-    r"awesome|fantastic|spot\s+on)",
-    re.IGNORECASE
-)
-positive = bool(positive_re.search(prompt))
-
-# Composite frustration score [0.0, 1.0]
-score = 0.0
-if swear_count > 0:     score += min(0.5, swear_count * 0.2)
-if uppercase_words > 0: score += min(0.3, uppercase_words * 0.1)
-if correction:          score += 0.3
-frustration_score = round(min(1.0, score), 2)
-
-ts = int(time.time())
-payload = json.dumps({{
-    "event": "user_signal",
-    "ts": ts,
-    "uppercase_words": uppercase_words,
-    "swear_count": swear_count,
-    "correction": correction,
-    "positive": positive,
-    "frustration_score": frustration_score
-}}).encode()
-
-try:
-    s = _sock.socket(_sock.AF_UNIX)
-    s.connect(sock_path)
-    s.sendall(payload)
-    s.close()
-except Exception:
-    pass
-PYEOF
-# Touch activity signal (always, regardless of socket availability)
-touch "{activity}"
-"#,
-        socket = socket.display(),
-        activity = expand_tilde(&config.idle.activity_signal).display(),
-    );
-    let path = dir.join("user-prompt-submit.sh");
-    std::fs::write(&path, &script)?;
-    // Mark executable so Claude Code can run it directly
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
-}
-
-fn write_stop_hook(dir: &std::path::Path, config: &Config) -> Result<()> {
-    let socket = config.data_dir().join("daemon.sock");
-    let script = format!(
-        r#"#!/bin/bash
-# i-dream: Stop hook — records session end for consolidation timing
-SOCKET="{socket}"
-if [ -S "$SOCKET" ]; then
-    echo '{{"event":"session_end","ts":'$(date +%s)'}}' \
-        | python3 -c "import sys,socket as S; s=S.socket(S.AF_UNIX); s.connect('$SOCKET'); s.sendall(sys.stdin.buffer.read()); s.close()" 2>/dev/null || true
-fi
-"#,
-        socket = socket.display(),
-    );
-    std::fs::write(dir.join("stop.sh"), &script)?;
-    Ok(())
 }

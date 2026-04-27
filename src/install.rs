@@ -51,20 +51,27 @@ pub fn run(
     Ok(())
 }
 
-fn print_hooks_section(config: &Config) -> Result<()> {
-    let hooks_dir = config.data_dir().join("hooks");
-    println!("=== hooks ({}) ===", hooks_dir.display());
-    let scripts = [
-        ("SessionStart", "session-start.sh"),
-        ("PostToolUse", "post-tool-use.sh"),
-        ("UserPromptSubmit", "user-prompt-submit.sh"),
-        ("Stop", "stop.sh"),
+fn print_hooks_section(_config: &Config) -> Result<()> {
+    let bin = current_exe()?;
+    let bin_str = if bin.display().to_string().chars().any(char::is_whitespace) {
+        format!("\"{}\"", bin.display())
+    } else {
+        bin.display().to_string()
+    };
+    println!("=== hooks (~/.claude/settings.json) ===");
+    let entries: &[(&str, &str)] = &[
+        ("SessionStart", "session_start"),
+        ("PostToolUse", "post_tool_use"),
+        ("UserPromptSubmit", "user_prompt_submit"),
+        ("Stop", "stop"),
     ];
-    for (event, name) in scripts {
-        println!(
-            "  {event}: bash {}",
-            hooks_dir.join(name).display()
-        );
+    for (event, signal) in entries {
+        let extra = if *signal == "user_prompt_submit" {
+            " --analyze-sentiment"
+        } else {
+            ""
+        };
+        println!("  {event}: {bin_str} signal {signal} --stdin{extra}");
     }
     Ok(())
 }
