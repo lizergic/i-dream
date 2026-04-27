@@ -1,0 +1,17 @@
+[package]
+name = "claude-mem-reader"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only adapter for claude-mem.db (federation contract: v_observations, v_sessions, v_summaries) with a transcript-file fallback."
+license = "MIT"
+
+[dependencies]
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+anyhow = "1"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

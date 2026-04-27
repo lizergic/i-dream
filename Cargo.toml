@@ -1,3 +1,6 @@
+[workspace]
+members = ["crates/claude-mem-reader"]
+
 [package]
 name = "i-dream"
 version = "0.1.0"
