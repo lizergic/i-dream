@@ -9,6 +9,7 @@ mod hooks;
 mod install;
 mod logging;
 mod modules;
+mod report_io;
 mod signal_analysis;
 #[cfg(target_os = "macos")]
 mod service;
@@ -18,7 +19,16 @@ mod transcript;
 use anyhow::{Context, Result};
 use clap::Parser;
 use cli::{Cli, Command};
+use i_dream::platform::Platform;
 use tracing::{info, warn};
+
+fn load_daemon_state(config: &config::Config) -> daemon::DaemonState {
+    let path = config.data_dir().join("state.json");
+    match std::fs::read_to_string(&path) {
+        Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+        Err(_) => daemon::DaemonState::default(),
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -161,6 +171,16 @@ async fn main() -> Result<()> {
         } => {
             let config = config::Config::load(&cli.config)?;
             install::run(&config, hooks_only, autostart_only, print_only)?;
+        }
+
+        Command::Open => {
+            let config = config::Config::load(&cli.config)?;
+            // Reload state.json without spinning up a full Daemon —
+            // we don't want to bind sockets or claim the PID file.
+            let state = load_daemon_state(&config);
+            let path = report_io::refresh(&config, &state)?;
+            println!("Report refreshed at {}", path.display());
+            i_dream::platform::current::Impl::open_in_browser(&path)?;
         }
 
         Command::Signal {

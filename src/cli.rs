@@ -86,6 +86,13 @@ pub enum Command {
     /// Show current configuration
     Config,
 
+    /// Refresh the subconscious report and open it in the default
+    /// browser. The report lives at `~/.claude/subconscious/report.html`
+    /// and is also auto-rewritten at the end of every consolidation
+    /// cycle. This subcommand always regenerates first so users see a
+    /// fresh page.
+    Open,
+
     /// One-shot installer: registers hooks + autostart in a single
     /// idempotent step. `--print-only` previews the artifacts (plist /
     /// task XML / systemd unit, plus the hook script paths) without
