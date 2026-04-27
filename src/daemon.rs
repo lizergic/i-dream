@@ -2084,6 +2084,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "99");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn wait_for_exit_returns_immediately_for_dead_pid() {
         // With a nonexistent PID, wait_for_exit should return true

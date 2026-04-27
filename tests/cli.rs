@@ -120,6 +120,7 @@ fn status_without_daemon_reports_stopped() {
     assert!(!data_dir.join("daemon.pid").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn status_with_stale_pid_file_reports_stale() {
     // Write a PID that couldn't possibly be alive — i32::MAX is well
@@ -177,6 +178,7 @@ fn stop_without_daemon_prints_friendly_message() {
         .stdout(predicate::str::contains("No daemon running"));
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_with_stale_pid_cleans_up_silently() {
     // Write a stale PID. `stop` should:
