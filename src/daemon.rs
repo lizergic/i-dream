@@ -4,6 +4,7 @@ use crate::api::ClaudeClient;
 use crate::cli::DreamPhase;
 use crate::config::Config;
 use crate::dream_trace::{DreamTracer, EventKind, Phase as TracePhase};
+#[cfg(unix)]
 use crate::events::{HookEvent, HookEventRecord};
 use crate::modules::{
     Module,
@@ -11,11 +12,13 @@ use crate::modules::{
     insight_digest::InsightDigestModule,
     introspection::{IntrospectionModule, ReasoningPatterns},
     intuition::IntuitionModule,
-    metacog::{MetacogModule, ToolActivitySample},
+    metacog::MetacogModule,
     prospective::{FiredRecord, Intention, Priority, ProspectiveModule, Trigger},
     registry::DomainRegistry,
     user_settings::UserSettings,
 };
+#[cfg(unix)]
+use crate::modules::metacog::ToolActivitySample;
 use crate::store::Store;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -24,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};

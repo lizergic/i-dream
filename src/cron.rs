@@ -7,8 +7,10 @@
 
 use crate::cli::CronAction;
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "macos")]
 use std::fs;
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 const DAILY_LABEL: &str = "com.alcatraz.i-dream-daily";

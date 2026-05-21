@@ -143,10 +143,11 @@ fn discover_external_manifests() -> Vec<crate::modules::DomainManifest> {
     let mut out = vec![];
     let mut seen: HashSet<String> = HashSet::new();
 
-    let home = match std::env::var("HOME") {
-        Ok(h) => h,
-        Err(_) => return out,
-    };
+    // `dirs::home_dir()` (wrapped here by `platform::paths::home_dir`) resolves
+    // via HOME on Unix and USERPROFILE on Windows. The previous direct
+    // `std::env::var("HOME")` returned Err on Windows and the entire plugin
+    // system silently skipped discovery.
+    let home = i_dream::platform::paths::home_dir();
 
     // 1) Centralized: ~/.claude/i-dream/domains/*.toml
     let central_dir = PathBuf::from(&home).join(".claude/i-dream/domains");
