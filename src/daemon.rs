@@ -25,8 +25,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal;
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal as unix_signal};
 use tracing::{debug, error, info, warn};
 
@@ -215,12 +217,22 @@ impl Daemon {
 
         let check_interval = Duration::from_secs(self.config.idle.check_interval_minutes * 60);
 
-        // Bind Unix socket for hook events.
+        // Bind Unix socket for hook events. POSIX-only; the touch-file
+        // mailbox (a later phase) will give Windows an equivalent IPC.
+        #[cfg(unix)]
         let socket_path = self.config.data_dir().join("daemon.sock");
+        #[cfg(unix)]
         bind_socket(&socket_path)?;
+        #[cfg(unix)]
         let listener = UnixListener::bind(&socket_path)
             .with_context(|| format!("Failed to bind {}", socket_path.display()))?;
+        #[cfg(unix)]
         info!("Hook socket listening on {}", socket_path.display());
+        #[cfg(not(unix))]
+        info!(
+            "Hook socket disabled on this platform; touch-file mailbox \
+             arrives in a later phase."
+        );
 
         // Install a SIGTERM handler for supervisor-driven shutdown.
         //
@@ -236,9 +248,11 @@ impl Daemon {
         // stays installed for the whole daemon lifetime — dropping
         // the `Signal` would reset the signal disposition back to
         // the default.
+        #[cfg(unix)]
         let mut sigterm =
             unix_signal(SignalKind::terminate()).context("Failed to install SIGTERM handler")?;
 
+        #[cfg(unix)]
         let result: Result<()> = loop {
             tokio::select! {
                 _ = signal::ctrl_c() => {
@@ -278,7 +292,25 @@ impl Daemon {
             }
         };
 
+        // Windows loop: same shape, minus the Unix-only arms. No socket
+        // listener, no SIGTERM (Ctrl+C is the only supported shutdown
+        // signal until the touch-file mailbox lands).
+        #[cfg(not(unix))]
+        let result: Result<()> = loop {
+            tokio::select! {
+                _ = signal::ctrl_c() => {
+                    info!("Received Ctrl+C, shutting down");
+                    break Ok(());
+                }
+                _ = tokio::time::sleep(check_interval) => {
+                    self.check_and_run().await;
+                    self.check_and_run_briefing().await;
+                }
+            }
+        };
+
         // Best-effort cleanup — don't let a missing file block shutdown.
+        #[cfg(unix)]
         if let Err(e) = std::fs::remove_file(&socket_path) {
             debug!("Failed to remove socket file on shutdown: {e}");
         }
@@ -1161,27 +1193,44 @@ impl Daemon {
             return Ok(());
         }
 
-        // Send SIGTERM. Safety: we verified the PID is alive and the
-        // kill(2) syscall with a valid signal is always well-defined.
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
+        #[cfg(unix)]
+        {
+            // Send SIGTERM. Safety: we verified the PID is alive and the
+            // kill(2) syscall with a valid signal is always well-defined.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+
+            // Poll for graceful exit (30 × 100 ms = 3 s).
+            let exited = wait_for_exit(pid, 30, Duration::from_millis(100)).await;
+
+            if !exited {
+                warn!("Daemon (PID {pid}) did not exit on SIGTERM, sending SIGKILL");
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                // Give the kernel a moment to reap.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = std::fs::remove_file(&pid_path);
+                println!("Force-stopped daemon (PID {pid})");
+            } else {
+                let _ = std::fs::remove_file(&pid_path);
+                println!("Stopped daemon (PID {pid})");
+            }
         }
 
-        // Poll for graceful exit (30 × 100 ms = 3 s).
-        let exited = wait_for_exit(pid, 30, Duration::from_millis(100)).await;
-
-        if !exited {
-            warn!("Daemon (PID {pid}) did not exit on SIGTERM, sending SIGKILL");
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
-            // Give the kernel a moment to reap.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = std::fs::remove_file(&pid_path);
-            println!("Force-stopped daemon (PID {pid})");
-        } else {
-            let _ = std::fs::remove_file(&pid_path);
-            println!("Stopped daemon (PID {pid})");
+        #[cfg(not(unix))]
+        {
+            // Windows: no portable SIGTERM equivalent without a `windows-sys`
+            // dep. The touch-file mailbox (a later phase) will let us write
+            // a Stop signal the daemon polls; until then, point the operator
+            // at Task Manager and leave the PID file in place so subsequent
+            // `i-dream status` calls remain accurate.
+            println!(
+                "Daemon (PID {pid}) is running. Stop it from Task Manager \
+                 (end the i-dream.exe process); a cross-platform stop signal \
+                 lands with the touch-file mailbox."
+            );
         }
         Ok(())
     }
@@ -1290,13 +1339,23 @@ fn write_pid_file(path: &Path, pid: u32) -> Result<()> {
 /// permission and existence checks without actually delivering a
 /// signal. Returns `true` iff the process exists. This is the portable
 /// Unix idiom and is exactly what `systemctl` / `docker` do.
+///
+/// Windows stub: accept any positive PID. A future patch will use
+/// `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, ...)`.
 fn is_process_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
-    // Safety: kill(2) with sig=0 is always safe — it performs checks
-    // but delivers no signal, and has no side effects on the target.
-    unsafe { libc::kill(pid, 0) == 0 }
+    #[cfg(unix)]
+    {
+        // Safety: kill(2) with sig=0 is always safe — it performs checks
+        // but delivers no signal, and has no side effects on the target.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Poll `is_process_alive` up to `attempts` times waiting `interval`
@@ -1328,6 +1387,7 @@ fn pid_file_path() -> PathBuf {
 ///   3. If the connect fails (ECONNREFUSED / ENOENT / similar), the socket
 ///      is stale — remove it and proceed normally.
 ///   4. If no file exists, just ensure the parent directory is present.
+#[cfg(unix)]
 fn bind_socket(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1362,6 +1422,7 @@ fn bind_socket(path: &Path) -> Result<()> {
 ///
 /// Task #4 (SessionStart response injection) will populate the response
 /// body with matched intuitions/intentions for `SessionStart` events.
+#[cfg(unix)]
 async fn handle_hook_connection(stream: UnixStream, store: &Store) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -1717,6 +1778,7 @@ mod tests {
     // If this breaks, hook-to-daemon communication is dead even
     // though the event schema tests still pass.
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn handle_hook_connection_persists_event_to_jsonl() {
         let dir = TempDir::new().unwrap();
@@ -1754,6 +1816,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn handle_hook_connection_rejects_malformed_payload() {
         let dir = TempDir::new().unwrap();
@@ -1781,6 +1844,7 @@ mod tests {
         assert_eq!(store.count_jsonl(EVENTS_LOG).unwrap(), 0);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn handle_hook_connection_handles_multiple_events_in_sequence() {
         // The listener calls handle_hook_connection once per accept.
@@ -1861,6 +1925,7 @@ mod tests {
     // metacog loses its per-tool heartbeat signal and the daemon
     // has no way to prioritize which sessions to deep-sample.
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn tool_use_writes_metacog_activity_sample() {
         let dir = TempDir::new().unwrap();
@@ -1896,6 +1961,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn session_start_does_not_write_activity_sample() {
         // Only tool_use events produce activity samples. SessionStart
@@ -1929,6 +1995,7 @@ mod tests {
         assert_eq!(store.count_jsonl(METACOG_ACTIVITY_LOG).unwrap(), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn bind_socket_removes_stale_file() {
         let dir = TempDir::new().unwrap();
@@ -1941,6 +2008,7 @@ mod tests {
         assert!(!socket_path.exists(), "Stale file should be removed");
     }
 
+    #[cfg(unix)]
     #[test]
     fn bind_socket_creates_parent_dir() {
         let dir = TempDir::new().unwrap();
@@ -2335,11 +2403,13 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn is_process_alive_reports_false_for_nonexistent_pid() {
         // PID 0x7FFF_FFFF is outside any realistic PID range on Linux
         // and macOS (both cap at well below 2^31-1), so it should
         // always read as dead. Also check a few zero/negative guards.
+        // (Windows stub accepts any positive PID; tested separately.)
         assert!(!is_process_alive(i32::MAX));
         assert!(!is_process_alive(0));
         assert!(!is_process_alive(-1));
@@ -2393,6 +2463,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "99");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn wait_for_exit_returns_immediately_for_dead_pid() {
         // With a nonexistent PID, wait_for_exit should return true

@@ -22,6 +22,13 @@ pub fn handle(action: CronAction) -> Result<()> {
 }
 
 fn install_daily() -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        bail!("`i-dream cron install` requires macOS (uses launchd)");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
     let binary = resolve_binary()?;
     let home = std::env::var("HOME").context("HOME unset")?;
     let plist_path = PathBuf::from(&home)
@@ -94,9 +101,17 @@ fn install_daily() -> Result<()> {
     println!("   Status:    i-dream cron status");
     println!("   Uninstall: i-dream cron uninstall");
     Ok(())
+    }
 }
 
 fn uninstall_daily() -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        bail!("`i-dream cron uninstall` requires macOS (uses launchd)");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
     let home = std::env::var("HOME").context("HOME unset")?;
     let plist_path = PathBuf::from(&home)
         .join("Library/LaunchAgents")
@@ -115,9 +130,17 @@ fn uninstall_daily() -> Result<()> {
         println!("  (plist was already absent)");
     }
     Ok(())
+    }
 }
 
 fn status_daily() -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        bail!("`i-dream cron status` requires macOS (uses launchd)");
+    }
+
+    #[cfg(target_os = "macos")]
+    {
     let home = std::env::var("HOME").context("HOME unset")?;
     let plist_path = PathBuf::from(&home)
         .join("Library/LaunchAgents")
@@ -149,6 +172,7 @@ fn status_daily() -> Result<()> {
         println!("  Run `i-dream cron install` to re-register.");
     }
     Ok(())
+    }
 }
 
 /// Resolve the `i-dream` binary to an absolute path for embedding in the

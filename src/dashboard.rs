@@ -745,9 +745,18 @@ fn is_process_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
-    // Safety: kill(2) with signal 0 performs permission + existence
-    // checks and delivers no signal; it has no side effects.
-    unsafe { libc::kill(pid, 0) == 0 }
+    #[cfg(unix)]
+    {
+        // Safety: kill(2) with signal 0 performs permission + existence
+        // checks and delivers no signal; it has no side effects.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows stub: accept any positive PID. A real implementation
+        // would use OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, ...).
+        true
+    }
 }
 
 /// Build a card for each of the five modules.

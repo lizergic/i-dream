@@ -359,13 +359,27 @@ fn update_latest_symlink(daily_dir: &Path, target: &Path) -> Result<()> {
     let latest = daily_dir.join("latest.md");
     // Remove existing symlink/file (ignore errors if it didn't exist).
     let _ = fs::remove_file(&latest);
-    // Symlink relative to daily_dir for portability.
-    let rel = target
-        .file_name()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| target.to_path_buf());
-    std::os::unix::fs::symlink(&rel, &latest)
-        .with_context(|| format!("Cannot symlink {} -> {}", latest.display(), rel.display()))?;
+    #[cfg(unix)]
+    {
+        // Symlink relative to daily_dir for portability.
+        let rel = target
+            .file_name()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| target.to_path_buf());
+        std::os::unix::fs::symlink(&rel, &latest)
+            .with_context(|| format!("Cannot symlink {} -> {}", latest.display(), rel.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows: symlink creation requires Developer Mode or admin
+        // privileges, so copy the file instead. The on-disk shape differs
+        // (regular file vs. symlink) but the user-facing semantics —
+        // `latest.md` always reflects the newest daily digest — are the
+        // same.
+        fs::copy(target, &latest).with_context(|| {
+            format!("Cannot copy {} -> {}", target.display(), latest.display())
+        })?;
+    }
     Ok(())
 }
 

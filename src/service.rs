@@ -310,9 +310,16 @@ impl Paths {
 
 /// Build the `gui/$UID` domain specifier that launchctl bootstrap needs.
 fn gui_domain() -> Result<String> {
-    // `users::get_current_uid()` would add a dep; use libc directly.
-    let uid = unsafe { libc::getuid() };
-    Ok(format!("gui/{uid}"))
+    #[cfg(unix)]
+    {
+        // `users::get_current_uid()` would add a dep; use libc directly.
+        let uid = unsafe { libc::getuid() };
+        Ok(format!("gui/{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        anyhow::bail!("`i-dream service` requires macOS (uses launchctl)")
+    }
 }
 
 /// Find the most recently modified rolling log file in `logs_dir`.
@@ -475,8 +482,13 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn plist_redirects_stdout_and_stderr_into_logs_dir() {
+        // Pre-existing upstream test that assumes POSIX path rendering;
+        // on Windows the `/Users/test/...` PathBuf renders with backslashes
+        // and the substring assertion fails. Gated to macOS, where this
+        // plist actually runs.
         let plist = render_plist(&paths_fixture());
         assert!(
             plist.contains(

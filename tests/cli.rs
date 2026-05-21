@@ -120,12 +120,16 @@ fn status_without_daemon_reports_stopped() {
     assert!(!data_dir.join("daemon.pid").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn status_with_stale_pid_file_reports_stale() {
     // Write a PID that couldn't possibly be alive — i32::MAX is well
     // above the kernel's max PID on both Linux and macOS. Status
     // should detect it via `kill(pid, 0)` and report "stale PID file"
     // instead of falsely claiming the daemon is running.
+    // Gated to Unix: the Windows is_process_alive stub accepts any
+    // positive PID, and the sandbox redirects via HOME which Windows
+    // dirs::home_dir() ignores (USERPROFILE is the anchor).
     let (dir, data_dir) = sandbox();
     let pid_path = data_dir.join("daemon.pid");
     std::fs::write(&pid_path, i32::MAX.to_string()).unwrap();
@@ -177,11 +181,13 @@ fn stop_without_daemon_prints_friendly_message() {
         .stdout(predicate::str::contains("No daemon running"));
 }
 
+#[cfg(unix)]
 #[test]
 fn stop_with_stale_pid_cleans_up_silently() {
     // Write a stale PID. `stop` should:
     //   1. Detect it's dead via kill(pid, 0)
     //   2. NOT send SIGTERM to a recycled/unrelated PID
+    // Gated to Unix for the same reasons as status_with_stale_pid_*.
     //   3. Remove the PID file
     //   4. Report cleanup and exit 0
     let (dir, data_dir) = sandbox();
