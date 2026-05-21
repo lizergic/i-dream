@@ -172,7 +172,10 @@ impl DreamDomain for ExternalDomain {
                 ..Default::default()
             });
         }
-        let Some(script) = &self.manifest.consolidation.script else {
+        let Some(script) = pick_script_override(
+            &self.manifest.consolidation.script,
+            &self.manifest.consolidation.script_windows,
+        ) else {
             // No script declared — nothing to do (registry-only domain).
             return Ok(ConsolidationReport {
                 domain: self.name().to_string(),
@@ -180,10 +183,12 @@ impl DreamDomain for ExternalDomain {
             });
         };
         let script_path = expand_path(script);
+        let (program, args) = resolve_script_invocation(&script_path);
+        let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
         let timeout = parse_duration(&self.manifest.consolidation.timeout)
             .unwrap_or_else(|| Duration::from_secs(60));
         let start = std::time::Instant::now();
-        let output = run_with_timeout(&script_path, &[], timeout).with_context(|| {
+        let output = run_with_timeout(&program, &args_ref, timeout).with_context(|| {
             format!(
                 "External domain '{}' consolidate script failed: {}",
                 self.name(),
@@ -268,14 +273,22 @@ impl DreamDomain for ExternalDomain {
         // and the next pass would re-append the (already-recorded) insight AND
         // re-run the adapter. Log and swallow so consume stays idempotent:
         // the insight is recorded exactly once regardless of adapter outcome.
-        if let Some(adapter) = &self.manifest.dream.adapter {
+        if let Some(adapter) = pick_script_override(
+            &self.manifest.dream.adapter,
+            &self.manifest.dream.adapter_windows,
+        ) {
             let adapter_path = expand_path(adapter);
             if adapter_path.exists() {
+                let (program, args) = resolve_script_invocation(&adapter_path);
+                let args_ref: Vec<&str> = args.iter().map(String::as_str).collect();
                 match serde_json::to_string(output) {
                     Ok(json) => {
-                        if let Err(e) =
-                            run_with_stdin(&adapter_path, &json, Duration::from_secs(30))
-                        {
+                        if let Err(e) = run_with_stdin(
+                            &program,
+                            &args_ref,
+                            &json,
+                            Duration::from_secs(30),
+                        ) {
                             tracing::warn!(
                                 "External domain '{}' adapter {} failed (insight already recorded; not retried): {e:#}",
                                 self.name(),
@@ -477,11 +490,17 @@ fn drain_pipe<R: std::io::Read>(reader: Option<R>) -> String {
 
 /// Spawn a child process with the given stdin payload + wall-clock timeout.
 /// Used for invoking domain adapter.sh after a dream pass.
-fn run_with_stdin(program: &Path, stdin_payload: &str, timeout: Duration) -> Result<()> {
+fn run_with_stdin(
+    program: &Path,
+    args: &[&str],
+    stdin_payload: &str,
+    timeout: Duration,
+) -> Result<()> {
     // Both stdout and stderr are discarded — the adapter's exit status is the
     // only signal we act on. Discarding (not piping) avoids the pipe-buffer
     // deadlock that would otherwise hit a chatty adapter (see run_with_timeout).
     let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -528,10 +547,16 @@ pub fn load_manifest(path: &Path) -> Result<DomainManifest> {
 }
 
 fn substitute_placeholders(m: &mut DomainManifest) -> Result<()> {
+    // `i_dream::platform::paths::home_dir()` wraps `dirs::home_dir()`, which
+    // honors HOME on Unix and USERPROFILE on Windows. Direct `std::env::var
+    // ("HOME")` returned Err on Windows and silently disabled manifest
+    // discovery + path expansion.
+    let home_dir = i_dream::platform::paths::home_dir();
+    let home_str = home_dir.to_string_lossy().to_string();
+
     let root_str = m.domain.root.to_string_lossy().to_string();
     let expanded_root = if let Some(stripped) = root_str.strip_prefix("~/") {
-        let home = std::env::var("HOME").context("HOME unset")?;
-        PathBuf::from(home).join(stripped)
+        home_dir.join(stripped)
     } else {
         m.domain.root.clone()
     };
@@ -541,11 +566,7 @@ fn substitute_placeholders(m: &mut DomainManifest) -> Result<()> {
         let s = p.to_string_lossy().to_string();
         let s = s.replace("{root}", &expanded_root.to_string_lossy());
         let s = if let Some(stripped) = s.strip_prefix("~/") {
-            if let Ok(home) = std::env::var("HOME") {
-                format!("{home}/{stripped}")
-            } else {
-                s
-            }
+            format!("{home_str}/{stripped}")
         } else {
             s
         };
@@ -562,15 +583,88 @@ fn substitute_placeholders(m: &mut DomainManifest) -> Result<()> {
     sub(&mut m.event_stream.path);
     sub_opt(&mut m.event_stream.schema_hint);
     sub_opt(&mut m.consolidation.script);
+    sub_opt(&mut m.consolidation.script_windows);
     sub_opt(&mut m.dream.prompt_path);
     sub_opt(&mut m.dream.insights_path);
     sub_opt(&mut m.dream.cursor_path);
     sub_opt(&mut m.dream.adapter);
+    sub_opt(&mut m.dream.adapter_windows);
     sub_opt(&mut m.hinter.tldr_path);
     sub_opt(&mut m.hinter.triggers_path);
     sub_opt(&mut m.snapshot.src_dir);
 
     Ok(())
+}
+
+/// Pick the platform-appropriate script path. On Windows, prefer
+/// `script_windows` (or `adapter_windows`) when set; everywhere else
+/// (and on Windows without an explicit override) fall back to the
+/// default `script` / `adapter`.
+fn pick_script_override<'a>(
+    default: &'a Option<PathBuf>,
+    windows: &'a Option<PathBuf>,
+) -> Option<&'a PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if windows.is_some() {
+            return windows.as_ref();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = windows;
+    }
+    default.as_ref()
+}
+
+/// Resolve a manifest script path into the actual (program, args) tuple
+/// used to spawn it.
+///
+/// On Unix this is just `(path, [])` — POSIX scripts run directly via
+/// their shebang line. On Windows, `Command::new("foo.sh")` fails
+/// because `.sh` isn't a recognized PATHEXT entry, so we wrap known
+/// scripted extensions with their interpreter:
+///   - `.sh` / `.bash` → `bash -c "<path>"`
+///   - `.ps1` → `powershell -NoProfile -ExecutionPolicy Bypass -File <path>`
+///   - `.py` → `python <path>`
+///   - everything else (`.exe`, `.bat`, `.cmd`, no extension) → direct
+///
+/// Manifest authors who want fine-grained control can ship a
+/// platform-specific path via `script_windows` / `adapter_windows` —
+/// the override is picked before this helper runs, so an explicit
+/// `.cmd` Windows script lands as `Command::new("foo.cmd")` without
+/// wrapping.
+fn resolve_script_invocation(path: &Path) -> (PathBuf, Vec<String>) {
+    #[cfg(unix)]
+    {
+        (path.to_path_buf(), Vec::new())
+    }
+    #[cfg(not(unix))]
+    {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase);
+        let path_str = path.to_string_lossy().to_string();
+        match ext.as_deref() {
+            Some("sh") | Some("bash") => (
+                PathBuf::from("bash"),
+                vec!["-c".into(), path_str],
+            ),
+            Some("ps1") => (
+                PathBuf::from("powershell"),
+                vec![
+                    "-NoProfile".into(),
+                    "-ExecutionPolicy".into(),
+                    "Bypass".into(),
+                    "-File".into(),
+                    path_str,
+                ],
+            ),
+            Some("py") => (PathBuf::from("python"), vec![path_str]),
+            _ => (path.to_path_buf(), Vec::new()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -838,6 +932,117 @@ severity_order = ["low", "med", "high"]
         );
     }
 
+    #[test]
+    fn pick_script_override_falls_back_to_default_when_no_windows_value() {
+        let default = Some(PathBuf::from("/x/consolidate.sh"));
+        let windows: Option<PathBuf> = None;
+        assert_eq!(pick_script_override(&default, &windows), default.as_ref());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn pick_script_override_picks_windows_when_present_on_windows() {
+        let default = Some(PathBuf::from("/x/consolidate.sh"));
+        let windows = Some(PathBuf::from("C:/x/consolidate.cmd"));
+        assert_eq!(pick_script_override(&default, &windows), windows.as_ref());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn pick_script_override_ignores_windows_off_windows() {
+        let default = Some(PathBuf::from("/x/consolidate.sh"));
+        let windows = Some(PathBuf::from("C:/x/consolidate.cmd"));
+        assert_eq!(pick_script_override(&default, &windows), default.as_ref());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_script_invocation_passes_through_on_unix() {
+        let path = PathBuf::from("/usr/local/bin/foo.sh");
+        let (program, args) = resolve_script_invocation(&path);
+        assert_eq!(program, path);
+        assert!(args.is_empty());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn resolve_script_invocation_wraps_sh_via_bash_on_windows() {
+        let path = PathBuf::from("C:/x/consolidate.sh");
+        let (program, args) = resolve_script_invocation(&path);
+        assert_eq!(program, PathBuf::from("bash"));
+        assert_eq!(args.first().map(String::as_str), Some("-c"));
+        assert_eq!(args.get(1).map(String::as_str), Some("C:/x/consolidate.sh"));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn resolve_script_invocation_wraps_ps1_via_powershell() {
+        let path = PathBuf::from("C:/x/run.ps1");
+        let (program, args) = resolve_script_invocation(&path);
+        assert_eq!(program, PathBuf::from("powershell"));
+        assert!(args.iter().any(|s| s == "-File"));
+        assert!(args.iter().any(|s| s == "C:/x/run.ps1"));
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn resolve_script_invocation_passes_through_native_exe_on_windows() {
+        let path = PathBuf::from(r"C:\tools\thing.exe");
+        let (program, args) = resolve_script_invocation(&path);
+        assert_eq!(program, path);
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn manifest_parses_script_windows_override() {
+        let toml = r#"
+[domain]
+name = "wd"
+version = "1.0"
+description = "windows-override"
+root = "/tmp/idr-wd"
+
+[event_stream]
+path = "{root}/events.jsonl"
+format = "jsonl"
+id_field = "id"
+ts_field = "ts"
+
+[consolidation]
+type = "external_script"
+script = "{root}/consolidate.sh"
+script_windows = "{root}/consolidate.cmd"
+cadence = "daily"
+
+[dream]
+enabled = true
+adapter = "{root}/adapter.sh"
+adapter_windows = "{root}/adapter.ps1"
+"#;
+        let p = write_temp("script-windows.toml", toml);
+        let m = load_manifest(&p).expect("manifest with windows overrides should parse");
+        assert_eq!(
+            m.consolidation.script.as_ref().unwrap().to_string_lossy(),
+            "/tmp/idr-wd/consolidate.sh"
+        );
+        assert_eq!(
+            m.consolidation
+                .script_windows
+                .as_ref()
+                .unwrap()
+                .to_string_lossy(),
+            "/tmp/idr-wd/consolidate.cmd"
+        );
+        assert_eq!(
+            m.dream.adapter.as_ref().unwrap().to_string_lossy(),
+            "/tmp/idr-wd/adapter.sh"
+        );
+        assert_eq!(
+            m.dream.adapter_windows.as_ref().unwrap().to_string_lossy(),
+            "/tmp/idr-wd/adapter.ps1"
+        );
+    }
+
     fn sample_manifest() -> DomainManifest {
         use crate::modules::{
             ConsolidationSpec, DomainHeader, DreamSpec, EventStreamSpec, HinterSpec,
@@ -861,6 +1066,7 @@ severity_order = ["low", "med", "high"]
                 enabled: true,
                 kind: "external_script".into(),
                 script: None,
+                script_windows: None,
                 cadence: "manifest".into(),
                 read_only_mode_flag: None,
                 timeout: "60s".into(),

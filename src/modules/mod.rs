@@ -418,6 +418,13 @@ pub struct ConsolidationSpec {
     pub kind: String,
     #[serde(default)]
     pub script: Option<PathBuf>,
+    /// Optional Windows-specific override for `script`. When set and the
+    /// daemon is running on Windows, this path is used in place of
+    /// `script` (e.g. a `.ps1` or `.bat` parallel to a Unix `.sh`). When
+    /// unset, the loader falls back to wrapping the default `script` via
+    /// a known interpreter for `.sh` / `.ps1` / `.py` extensions.
+    #[serde(default)]
+    pub script_windows: Option<PathBuf>,
     pub cadence: String,
     #[serde(default)]
     pub read_only_mode_flag: Option<String>,
@@ -441,6 +448,11 @@ pub struct DreamSpec {
     pub cursor_path: Option<PathBuf>,
     #[serde(default)]
     pub adapter: Option<PathBuf>,
+    /// Optional Windows-specific override for `adapter`. Same semantics
+    /// as `consolidation.script_windows` — explicit override beats
+    /// extension-based interpreter wrapping.
+    #[serde(default)]
+    pub adapter_windows: Option<PathBuf>,
     /// Event fields the dream prompt should surface per delta event. Without
     /// these the prompt carries only event id + timestamp, so the model is
     /// asked to find patterns in content it never sees. A domain lists the
@@ -585,6 +597,7 @@ impl<M: Module> NativeAdapter<M> {
                 enabled: true,
                 kind: "native".to_string(),
                 script: None,
+                script_windows: None,
                 cadence: "manifest".to_string(),
                 read_only_mode_flag: None,
                 timeout: default_timeout(),
