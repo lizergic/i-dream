@@ -8,3 +8,4 @@
 //! abstraction; further phases may add more public modules here.
 
 pub mod platform;
+pub mod signals;

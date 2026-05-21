@@ -121,6 +121,21 @@ pub enum Command {
     /// Show current configuration
     Config,
 
+    /// Emit a signal to the running daemon (used by hook scripts).
+    ///
+    /// Writes a small JSON file under `~/.claude/subconscious/signals/`.
+    /// The daemon drains and dispatches these on each poll, replacing
+    /// the Unix-socket hook channel on platforms where it isn't
+    /// available (Windows) and serving as a single transport everywhere
+    /// else.
+    Signal {
+        /// Event name: session_start, user_prompt_submit, post_tool_use, stop, session_end
+        event: String,
+        /// JSON payload (defaults to `{}`)
+        #[arg(long, default_value = "{}")]
+        payload: String,
+    },
+
     /// Manage the menubar widget (i-dream-bar).
     Widget {
         #[command(subcommand)]
