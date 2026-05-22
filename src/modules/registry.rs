@@ -175,6 +175,7 @@ fn discover_external_manifests() -> Vec<crate::modules::DomainManifest> {
         PathBuf::from(&home).join(".claude/memory-domain"),
         PathBuf::from(&home).join(".claude/sessions-domain"),
         PathBuf::from(&home).join(".claude/pinned"),
+        PathBuf::from(&home).join(".claude/claude-mem-domain"),
     ];
     for root in &sibling_roots {
         let p = root.join(".i-dream-domain.toml");
