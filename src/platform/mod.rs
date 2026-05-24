@@ -27,11 +27,16 @@ pub use linux as current;
 use std::path::Path;
 
 /// Each platform exposes the same operations: register/unregister/inspect
-/// autostart, and open a file in the user's default browser.
+/// autostart, render the autostart artifact (for --print-only previews), and
+/// open a file in the user's default browser.
 pub trait Platform {
     fn install_autostart(binary_path: &Path) -> anyhow::Result<()>;
     fn uninstall_autostart() -> anyhow::Result<()>;
     fn autostart_status() -> AutostartStatus;
+    /// Render the autostart artifact body — schtasks Task XML on Windows,
+    /// launchd plist on macOS, systemd unit on Linux — without touching the
+    /// filesystem. Used by `i-dream install --print-only`.
+    fn render_autostart(binary_path: &Path) -> anyhow::Result<String>;
     fn open_in_browser(path: &Path) -> anyhow::Result<()>;
 }
 

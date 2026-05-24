@@ -98,6 +98,11 @@ impl Platform for Impl {
         Ok(())
     }
 
+    fn render_autostart(binary_path: &Path) -> anyhow::Result<String> {
+        let user = current_username()?;
+        Ok(build_task_xml(binary_path, &user))
+    }
+
     fn autostart_status() -> AutostartStatus {
         let out = Command::new("schtasks")
             .args(["/Query", "/TN", TASK_NAME])

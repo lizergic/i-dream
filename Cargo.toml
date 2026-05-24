@@ -64,6 +64,9 @@ dotenvy = "0.15"
 # Unix signal handling
 libc = "0.2"
 
+# Sentiment-regex matching for UserPromptSubmit hook
+regex = "1"
+
 [dev-dependencies]
 tempfile = "3"
 assert_cmd = "2"

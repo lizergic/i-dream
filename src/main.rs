@@ -12,10 +12,12 @@ mod events;
 mod graph_metrics;
 mod hooks;
 mod idream_runtime;
+mod install;
 mod logging;
 mod modules;
 mod pin;
 mod service;
+mod signal_analysis;
 mod store;
 mod transcript;
 mod widget;
@@ -132,6 +134,22 @@ async fn main() -> Result<()> {
         Command::Hooks { action } => {
             let config = config::Config::load(&cli.config)?;
             hooks::manage(&config, action)?;
+        }
+
+        Command::Install {
+            print_only,
+            hooks_only,
+            autostart_only,
+        } => {
+            let config = config::Config::load(&cli.config)?;
+            install::run(
+                &config,
+                install::InstallOptions {
+                    print_only,
+                    hooks_only,
+                    autostart_only,
+                },
+            )?;
         }
 
         Command::Service { action } => {
@@ -299,7 +317,12 @@ async fn main() -> Result<()> {
             println!("{}", toml::to_string_pretty(&config)?);
         }
 
-        Command::Signal { event, payload } => {
+        Command::Signal {
+            event,
+            payload,
+            stdin,
+            analyze_sentiment,
+        } => {
             let Some(ev) = i_dream::signals::SignalEvent::from_filename_prefix(&event) else {
                 eprintln!("unknown signal event: {event}");
                 eprintln!(
@@ -307,8 +330,59 @@ async fn main() -> Result<()> {
                 );
                 std::process::exit(2);
             };
+
+            // Source the raw payload — stdin wins when --stdin is set so
+            // Claude Code can pipe its hook JSON directly. Empty stdin
+            // collapses to "{}" so a missing payload still writes a
+            // valid (if minimal) event for the daemon to drain.
+            let raw = if stdin {
+                use std::io::Read;
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf)?;
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    "{}".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            } else {
+                payload
+            };
+
+            // Optional sentiment augmentation. Failures here are
+            // best-effort: the original payload still gets written so a
+            // malformed prompt never silently swallows the signal.
+            let final_bytes: Vec<u8> = if analyze_sentiment {
+                match serde_json::from_str::<serde_json::Value>(&raw) {
+                    Ok(mut v) => {
+                        let prompt = v
+                            .get("prompt")
+                            .and_then(|p| p.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(obj) = v.as_object_mut() {
+                            let a = signal_analysis::analyze(&prompt);
+                            obj.insert("uppercase_words".into(), a.uppercase_words.into());
+                            obj.insert("swear_count".into(), a.swear_count.into());
+                            obj.insert("correction".into(), a.correction.into());
+                            obj.insert("positive".into(), a.positive.into());
+                            obj.insert(
+                                "frustration_score".into(),
+                                serde_json::Number::from_f64(a.frustration_score)
+                                    .map(serde_json::Value::Number)
+                                    .unwrap_or(serde_json::Value::Null),
+                            );
+                        }
+                        serde_json::to_vec(&v)?
+                    }
+                    Err(_) => raw.into_bytes(),
+                }
+            } else {
+                raw.into_bytes()
+            };
+
             let writer = i_dream::signals::SignalWriter::new(i_dream::platform::paths::signal_dir());
-            writer.write(ev, payload.as_bytes())?;
+            writer.write(ev, &final_bytes)?;
         }
 
         Command::SnapshotDiff {

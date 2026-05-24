@@ -63,6 +63,30 @@ pub enum Command {
         action: HookAction,
     },
 
+    /// Unified setup: install Claude Code hook entries AND register the
+    /// daemon for autostart on this OS (Task Scheduler on Windows, launchd
+    /// on macOS, systemd --user on Linux). Idempotent — re-runs replace
+    /// any existing i-dream hook entries and overwrite the autostart
+    /// artifact in place.
+    ///
+    /// `--print-only` previews both halves (autostart artifact body +
+    /// settings.json command-strings) to stdout without modifying the
+    /// filesystem. CI-friendly.
+    ///
+    /// `--hooks-only` and `--autostart-only` skip the other half; they're
+    /// mutually exclusive.
+    Install {
+        /// Preview without modifying the filesystem.
+        #[arg(long)]
+        print_only: bool,
+        /// Install only the hook entries; skip autostart registration.
+        #[arg(long, conflicts_with = "autostart_only")]
+        hooks_only: bool,
+        /// Register only autostart; skip hook entries.
+        #[arg(long)]
+        autostart_only: bool,
+    },
+
     /// Manage the daemon as a background service (launchd on macOS).
     ///
     /// This installs a launchd LaunchAgent that keeps the daemon
@@ -121,19 +145,36 @@ pub enum Command {
     /// Show current configuration
     Config,
 
-    /// Emit a signal to the running daemon (used by hook scripts).
+    /// Emit a signal to the running daemon (used by Claude Code hooks).
     ///
     /// Writes a small JSON file under `~/.claude/subconscious/signals/`.
     /// The daemon drains and dispatches these on each poll, replacing
     /// the Unix-socket hook channel on platforms where it isn't
     /// available (Windows) and serving as a single transport everywhere
     /// else.
+    ///
+    /// `--stdin` reads the hook payload off stdin instead of `--payload`;
+    /// this is the form Claude Code invokes via the settings.json
+    /// command-entries installed by `i-dream install`.
+    ///
+    /// `--analyze-sentiment` (UserPromptSubmit only) augments the payload
+    /// with uppercase_words / swear_count / correction / positive /
+    /// frustration_score derived from the `prompt` field — the same
+    /// fields the legacy bash + Python heredoc computed inline.
     Signal {
         /// Event name: session_start, user_prompt_submit, post_tool_use, stop, session_end
         event: String,
-        /// JSON payload (defaults to `{}`)
-        #[arg(long, default_value = "{}")]
+        /// JSON payload (defaults to `{}`). Ignored when --stdin is set.
+        #[arg(long, default_value = "{}", conflicts_with = "stdin")]
         payload: String,
+        /// Read the JSON payload from stdin instead of --payload.
+        #[arg(long)]
+        stdin: bool,
+        /// Run conversational-sentiment analysis on the payload's `prompt`
+        /// field and merge the derived fields back into the payload.
+        /// Only meaningful for `user_prompt_submit`.
+        #[arg(long)]
+        analyze_sentiment: bool,
     },
 
     /// Manage the menubar widget (i-dream-bar).

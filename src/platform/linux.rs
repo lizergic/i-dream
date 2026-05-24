@@ -70,6 +70,10 @@ impl Platform for Impl {
         Ok(())
     }
 
+    fn render_autostart(binary_path: &Path) -> anyhow::Result<String> {
+        Ok(build_systemd_unit(binary_path))
+    }
+
     fn autostart_status() -> AutostartStatus {
         if unit_path().exists() {
             AutostartStatus::Registered
